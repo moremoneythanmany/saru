@@ -7,6 +7,17 @@ import numpy as np
 import pytest
 
 from drone3d.datasets import (
+    CalibrationFrameSemanticsStatus,
+    CalibrationParseStatus,
+    CalibrationPresenceStatus,
+    CalibrationScientificStatus,
+    CalibrationStructureStatus,
+    CalibrationUnitStatus,
+    EuRoCCalibrationLoadError,
+    EuRoCCalibrationParseOutcome,
+    TimestampEpochStatus,
+    TimestampSynchronizationStatus,
+    TimestampUnit,
     EuRoCSourcePose,
     EuRoCSourceRow,
     EuRoCZipReader,
@@ -128,6 +139,103 @@ def set_camera_records(members, camera_name, records, image_filenames=None):
         members[f"{prefix}{filename}"] = f"{camera_name}:{filename}".encode()
 
 
+def test_generic_record_identity_and_exact_timestamp_are_attached(tmp_path):
+    archive = write_zip(tmp_path / "identity.zip", valid_members())
+    result = EuRoCZipReader(archive).load_sequence()
+
+    cam_frame = result.camera_frames["cam0"][0]
+    imu_sample = result.imu_samples[0]
+    source_pose = result.ground_truth[0]
+
+    for record in (cam_frame, imu_sample, source_pose):
+        identity = record.record_identity
+        assert identity is not None
+        assert identity.stream.sequence.dataset.dataset_namespace == "euroc_mav"
+        assert identity.stream.sequence.sequence_id == "identity"
+        assert identity.source_row >= 1
+
+    assert cam_frame.record_identity.stream.source_stream_name == "cam0"
+    assert imu_sample.record_identity.stream.source_stream_name == "imu0"
+    assert source_pose.record_identity.stream.source_stream_name == "state_groundtruth_estimate0"
+
+    for timestamp in (
+        cam_frame.timestamp,
+        imu_sample.timestamp,
+        source_pose.timestamp,
+    ):
+        exact = timestamp.exact_timestamp
+        assert exact is not None
+        assert exact.unit == TimestampUnit.NANOSECOND
+        assert exact.epoch.status == TimestampEpochStatus.UNKNOWN
+        assert exact.synchronization_status == TimestampSynchronizationStatus.UNKNOWN
+        assert exact.source_record == timestamp.record_identity
+
+    assert cam_frame.timestamp.raw_token == "100"
+    assert cam_frame.timestamp.exact_timestamp.raw_token == "100"
+    assert cam_frame.timestamp.parsed_ns == 100
+    assert isinstance(cam_frame.timestamp.parsed_ns, int)
+    assert source_pose.physical_source_frame_identity == "UNRESOLVED"
+    assert source_pose.body_frame_relationship == "UNRESOLVED"
+
+
+def test_reader_preserves_raw_timestamp_tokens_and_missing_row_identity(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/data.csv"] = (
+        "#timestamp [ns],filename\n"
+        " 100,100.png\n"
+        "200 ,200.png\n"
+        " 300 ,300.png\n"
+        ",empty.png\n"
+        "   ,spaces.png\n"
+        "bad,invalid.png\n"
+        "0,0.png\n"
+    ).encode()
+    members["mav0/imu0/data.csv"] = (
+        "#timestamp [ns],w_RS_S_x,w_RS_S_y,w_RS_S_z,a_RS_S_x,a_RS_S_y,a_RS_S_z\n"
+        "\n"
+        "bad,0.1,0.2,0.3,9.8,0.0,0.0\n"
+        "0,0.1,0.2,0.3,9.8,0.0,0.0\n"
+    ).encode()
+    for token, filename in (
+        (" 100", "100.png"),
+        ("200 ", "200.png"),
+        (" 300 ", "300.png"),
+        ("", "empty.png"),
+        ("   ", "spaces.png"),
+        ("bad", "invalid.png"),
+        ("0", "0.png"),
+    ):
+        members[f"mav0/cam0/data/{filename}"] = token.encode()
+
+    result = EuRoCZipReader(write_zip(tmp_path / "timestamp_tokens.zip", members)).load_sequence()
+    frames = result.camera_frames["cam0"]
+
+    assert [frame.timestamp.raw_token for frame in frames] == [
+        " 100", "200 ", " 300 ", "", "   ", "bad", "0",
+    ]
+    assert [frame.timestamp.parse_status for frame in frames] == [
+        "VALID", "VALID", "VALID", "MISSING", "MISSING", "INVALID_SYNTAX", "VALID",
+    ]
+    assert [frame.timestamp.parsed_ns for frame in frames] == [100, 200, 300, None, None, None, 0]
+    assert all(
+        frame.timestamp.exact_timestamp.raw_token == frame.timestamp.raw_token
+        for frame in frames
+    )
+    assert all(
+        frame.timestamp.exact_timestamp.value == frame.timestamp.parsed_ns
+        and frame.timestamp.exact_timestamp.source_record == frame.record_identity
+        for frame in frames
+    )
+
+    imu_missing = result.imu_samples[0]
+    imu_invalid = result.imu_samples[1]
+    assert imu_missing.timestamp.parse_status == "MISSING"
+    assert imu_missing.timestamp.exact_timestamp.raw_token is None
+    assert imu_missing.record_identity.source_row == 1
+    assert imu_invalid.timestamp.parse_status == "INVALID_SYNTAX"
+    assert imu_invalid.record_identity.source_row == 2
+
+
 def test_valid_sequence_loads_stream_counts_and_lazy_images(tmp_path):
     archive = write_zip(tmp_path / "MH_01_easy.zip", valid_members())
     before = hashlib.sha256(archive.read_bytes()).digest()
@@ -146,6 +254,318 @@ def test_valid_sequence_loads_stream_counts_and_lazy_images(tmp_path):
     assert reader.load_image_frame(cam0_frame) == b"cam0-100"
 
     assert hashlib.sha256(archive.read_bytes()).digest() == before
+
+
+def test_reader_calibration_values_retain_camera_and_imu_source_provenance(tmp_path):
+    result = EuRoCZipReader(write_zip(tmp_path / "calibration_provenance.zip", valid_members())).load_sequence()
+    camera = result.calibrations["cam0"]
+    imu = result.imu_calibration
+
+    assert imu is not None
+    assert set(camera.source_values) == {
+        "intrinsics",
+        "distortion_model",
+        "distortion_coefficients",
+        "resolution",
+        "T_BS",
+    }
+    assert set(imu.source_values) == {
+        "rate_hz",
+        "T_BS",
+        "gyroscope_noise_density",
+        "gyroscope_random_walk",
+        "accelerometer_noise_density",
+        "accelerometer_random_walk",
+    }
+    assert camera.source_values["intrinsics"].source_member == "mav0/cam0/sensor.yaml"
+    assert camera.source_values["intrinsics"].source_key == "intrinsics"
+    assert camera.source_values["intrinsics"].raw_text == " [458.654, 457.296, 367.215, 248.375]"
+    assert camera.source_values["intrinsics"].outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert camera.source_values["intrinsics"].parsed_value == (458.654, 457.296, 367.215, 248.375)
+    assert camera.source_values["distortion_model"].raw_text == " radial-tangential"
+    assert camera.source_values["distortion_model"].parsed_value == "radial-tangential"
+    assert camera.source_values["distortion_coefficients"].outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert camera.source_values["resolution"].parsed_value == (752, 480)
+    assert camera.source_values["T_BS"].source_member == camera.source
+    assert len(camera.source_values["T_BS"].parsed_value) == 16
+    assert tuple(camera.component_evidence) == (
+        "camera.distortion_coefficients",
+        "camera.distortion_model",
+        "camera.extrinsic",
+        "camera.intrinsics",
+        "camera.original_dimensions",
+    )
+    assert camera.component_evidence["camera.intrinsics"].structure_status == CalibrationStructureStatus.VALID
+    assert camera.component_evidence["camera.distortion_coefficients"].structure_status == CalibrationStructureStatus.VALID
+    assert camera.component_evidence["camera.original_dimensions"].structure_status == CalibrationStructureStatus.VALID
+    assert camera.component_evidence["camera.distortion_model"].structure_status == CalibrationStructureStatus.NOT_ASSESSED
+    assert camera.component_evidence["camera.distortion_model"].unit_status == CalibrationUnitStatus.UNKNOWN
+    assert camera.component_evidence["camera.intrinsics"].unit_status == CalibrationUnitStatus.UNKNOWN
+    assert camera.component_evidence["camera.extrinsic"].unit_status == CalibrationUnitStatus.UNKNOWN
+    camera_extrinsic = camera.component_evidence["camera.extrinsic"]
+    assert camera_extrinsic.frame_semantics_status == CalibrationFrameSemanticsStatus.SOURCE_DECLARED
+    assert camera_extrinsic.frame_claim.convention == "T_BS"
+    assert camera_extrinsic.frame_claim.source_frame is None
+    assert camera_extrinsic.frame_claim.destination_frame is None
+
+    assert imu.source_values["rate_hz"].source_member == "mav0/imu0/sensor.yaml"
+    assert imu.source_values["rate_hz"].source_key == "rate_hz"
+    assert imu.source_values["rate_hz"].raw_text == " 200"
+    assert imu.source_values["rate_hz"].parsed_value == 200.0
+    assert imu.source_values["T_BS"].outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert imu.source_values["gyroscope_noise_density"].parsed_value == pytest.approx(1.6968e-4)
+    assert imu.source_values["gyroscope_random_walk"].parsed_value == pytest.approx(1.9393e-5)
+    assert imu.source_values["accelerometer_noise_density"].parsed_value == pytest.approx(2.0e-3)
+    assert imu.source_values["accelerometer_random_walk"].parsed_value == pytest.approx(3.0e-3)
+    assert tuple(imu.component_evidence) == (
+        "imu.accelerometer_noise_density",
+        "imu.accelerometer_random_walk",
+        "imu.extrinsic",
+        "imu.gyroscope_noise_density",
+        "imu.gyroscope_random_walk",
+        "imu.nominal_frequency",
+    )
+    imu_extrinsic = imu.component_evidence["imu.extrinsic"]
+    assert imu_extrinsic.structure_status == CalibrationStructureStatus.VALID
+    assert imu_extrinsic.frame_semantics_status == CalibrationFrameSemanticsStatus.SOURCE_DECLARED
+    assert imu_extrinsic.frame_claim.convention == "T_BS"
+    assert imu_extrinsic.frame_claim.source_frame is None
+    assert imu_extrinsic.frame_claim.destination_frame is None
+    nominal_frequency = imu.component_evidence["imu.nominal_frequency"]
+    assert nominal_frequency.unit_status == CalibrationUnitStatus.SOURCE_DECLARED
+    assert nominal_frequency.unit == "Hz"
+    assert imu_extrinsic.unit_status == CalibrationUnitStatus.UNKNOWN
+    assert imu.component_evidence["imu.gyroscope_noise_density"].unit_status == CalibrationUnitStatus.UNKNOWN
+    assert all(
+        evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
+        for evidence in (*camera.component_evidence.values(), *imu.component_evidence.values())
+    )
+
+
+def test_missing_camera_source_key_is_retained_on_load_error(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "intrinsics: [458.654, 457.296, 367.215, 248.375]\n",
+        "",
+    ).encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "missing_camera_intrinsics.zip", members)).load_sequence()
+
+    evidence = error.value.source_values["intrinsics"]
+    assert error.value.source_member == "mav0/cam0/sensor.yaml"
+    assert evidence.source_member == "mav0/cam0/sensor.yaml"
+    assert evidence.source_key == "intrinsics"
+    assert evidence.outcome == EuRoCCalibrationParseOutcome.MISSING
+    assert evidence.raw_text is None and evidence.parsed_value is None
+
+
+def test_missing_distortion_model_is_distinct_from_legacy_model_value(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "distortion_model: radial-tangential\n",
+        "",
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "missing_distortion_model.zip", members)).load_sequence()
+    camera = result.calibrations["cam0"]
+
+    assert camera.distortion_model == "radial-tangential"
+    assert camera.source_values["distortion_model"].outcome == EuRoCCalibrationParseOutcome.MISSING
+    assert camera.source_values["distortion_model"].parsed_value is None
+    model_evidence = camera.component_evidence["camera.distortion_model"]
+    assert model_evidence.presence == CalibrationPresenceStatus.MISSING
+    assert model_evidence.parse_status == CalibrationParseStatus.NOT_ATTEMPTED
+
+
+def test_missing_camera_extrinsic_maps_to_component_missing(tmp_path):
+    members = valid_members()
+    sensor_text = members["mav0/cam0/sensor.yaml"].decode()
+    start = sensor_text.index("T_BS:")
+    end = sensor_text.index("rate_hz:")
+    members["mav0/cam0/sensor.yaml"] = (sensor_text[:start] + sensor_text[end:]).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "missing_camera_extrinsic.zip", members)).load_sequence()
+    camera = result.calibrations["cam0"]
+    extrinsic = camera.component_evidence["camera.extrinsic"]
+
+    assert camera.status == "AVAILABLE"
+    assert camera.extrinsic_body_from_camera is None
+    assert extrinsic.presence == CalibrationPresenceStatus.MISSING
+    assert extrinsic.parse_status == CalibrationParseStatus.NOT_ATTEMPTED
+    assert extrinsic.frame_semantics_status == CalibrationFrameSemanticsStatus.UNKNOWN
+
+
+def test_inline_malformed_camera_transform_is_present_and_invalid(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "T_BS:\n  cols: 4\n  rows: 4\n  data: [1.0, 0.0, 0.0, 0.1,\n         0.0, 1.0, 0.0, 0.2,\n         0.0, 0.0, 1.0, 0.3,\n         0.0, 0.0, 0.0, 1.0]",
+        "T_BS: [not-a-matrix]",
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "inline_invalid_camera_transform.zip", members)).load_sequence()
+    source_value = result.calibrations["cam0"].source_values["T_BS"]
+
+    assert source_value.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert source_value.raw_text == " [not-a-matrix]"
+    assert source_value.parsed_value is None
+    assert result.calibrations["cam0"].extrinsic_body_from_camera is None
+    extrinsic_evidence = result.calibrations["cam0"].component_evidence["camera.extrinsic"]
+    assert extrinsic_evidence.presence == CalibrationPresenceStatus.PRESENT
+    assert extrinsic_evidence.parse_status == CalibrationParseStatus.INVALID
+    assert extrinsic_evidence.structure_status == CalibrationStructureStatus.NOT_ASSESSED
+
+
+@pytest.mark.parametrize(
+    ("replacement", "expected_reason"),
+    [
+        ("         0.0, 0.0, 0.0, bad]", "non-numeric"),
+        ("         0.0, 0.0, 0.0, inf]", "non-finite"),
+    ],
+)
+def test_invalid_camera_transform_source_is_retained_on_load_error(tmp_path, replacement, expected_reason):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "         0.0, 0.0, 0.0, 1.0]",
+        replacement,
+    ).encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "invalid_camera_transform.zip", members)).load_sequence()
+
+    evidence = error.value.source_values["T_BS"]
+    assert evidence.source_member == "mav0/cam0/sensor.yaml"
+    assert evidence.source_key == "T_BS"
+    assert evidence.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert evidence.parsed_value is None
+    assert expected_reason in evidence.reason
+
+
+def test_parsed_but_structurally_invalid_camera_extrinsic_has_invalid_structure_evidence(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "         0.0, 0.0, 0.0, 1.0]",
+        "         0.0, 0.0, 0.0, 0.5]",
+    ).encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "structurally_invalid_camera_extrinsic.zip", members)).load_sequence()
+
+    evidence = error.value.component_evidence["camera.extrinsic"]
+    assert evidence.presence == CalibrationPresenceStatus.PRESENT
+    assert evidence.parse_status == CalibrationParseStatus.PARSED
+    assert evidence.structure_status == CalibrationStructureStatus.INVALID
+    assert "homogeneous bottom row" in evidence.structure_reason
+    assert evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
+
+
+def test_parsed_but_structurally_invalid_imu_extrinsic_has_invalid_structure_evidence(tmp_path):
+    members = valid_members()
+    members["mav0/imu0/sensor.yaml"] = IMU_SENSOR.replace(
+        "         0.0, 0.0, 0.0, 1.0]",
+        "         0.0, 0.0, 0.0, 0.5]",
+    ).encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "structurally_invalid_imu_extrinsic.zip", members)).load_sequence()
+
+    evidence = error.value.component_evidence["imu.extrinsic"]
+    assert evidence.presence == CalibrationPresenceStatus.PRESENT
+    assert evidence.parse_status == CalibrationParseStatus.PARSED
+    assert evidence.structure_status == CalibrationStructureStatus.INVALID
+    assert "homogeneous bottom row" in evidence.structure_reason
+    assert evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
+
+
+@pytest.mark.parametrize(
+    ("replacement", "expected_reason"),
+    [
+        ("intrinsics: [bad, 457.296, 367.215, 248.375]", "could not convert"),
+        ("intrinsics: [458.654, 457.296, 367.215]", "Expected 4 values"),
+        ("intrinsics: [nan, 457.296, 367.215, 248.375]", "non-finite"),
+    ],
+)
+def test_invalid_camera_source_values_are_attached_to_load_error(tmp_path, replacement, expected_reason):
+    members = valid_members()
+    original = "intrinsics: [458.654, 457.296, 367.215, 248.375]"
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(original, replacement).encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "invalid_camera_intrinsics.zip", members)).load_sequence()
+
+    evidence = error.value.source_values["intrinsics"]
+    assert evidence.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert evidence.raw_text == replacement.split(":", 1)[1]
+    assert evidence.parsed_value is None
+    assert expected_reason in evidence.reason
+
+
+def test_missing_and_whitespace_imu_values_are_not_reported_as_parsed(tmp_path):
+    members = valid_members()
+    members["mav0/imu0/sensor.yaml"] = IMU_SENSOR.replace("rate_hz: 200\n", "").encode()
+    missing_result = EuRoCZipReader(write_zip(tmp_path / "missing_imu_rate.zip", members)).load_sequence()
+    missing_imu = missing_result.imu_calibration
+
+    assert missing_imu is not None
+    assert missing_imu.nominal_frequency_hz == 200.0
+    assert missing_imu.source_values["rate_hz"].outcome == EuRoCCalibrationParseOutcome.MISSING
+    assert missing_imu.source_values["rate_hz"].parsed_value is None
+    rate_evidence = missing_imu.component_evidence["imu.nominal_frequency"]
+    assert rate_evidence.presence == CalibrationPresenceStatus.MISSING
+    assert rate_evidence.parse_status == CalibrationParseStatus.NOT_ATTEMPTED
+    assert rate_evidence.structure_status == CalibrationStructureStatus.NOT_ASSESSED
+    assert rate_evidence.unit_status == CalibrationUnitStatus.UNKNOWN
+
+    members["mav0/imu0/sensor.yaml"] = IMU_SENSOR.replace("rate_hz: 200", "rate_hz:   ").encode()
+    whitespace_result = EuRoCZipReader(write_zip(tmp_path / "whitespace_imu_rate.zip", members)).load_sequence()
+    whitespace_imu = whitespace_result.imu_calibration
+
+    assert whitespace_imu is not None
+    assert whitespace_imu.source_values["rate_hz"].outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert whitespace_imu.source_values["rate_hz"].raw_text == "   "
+    assert whitespace_imu.source_values["rate_hz"].parsed_value is None
+    assert whitespace_imu.nominal_frequency_hz == 200.0
+    whitespace_rate = whitespace_imu.component_evidence["imu.nominal_frequency"]
+    assert whitespace_rate.presence == CalibrationPresenceStatus.PRESENT
+    assert whitespace_rate.parse_status == CalibrationParseStatus.INVALID
+    assert whitespace_rate.unit_status == CalibrationUnitStatus.SOURCE_DECLARED
+    assert whitespace_rate.unit == "Hz"
+
+
+def test_absent_imu_sensor_yaml_keeps_none_reader_behavior(tmp_path):
+    members = valid_members()
+    members.pop("mav0/imu0/sensor.yaml")
+    result = EuRoCZipReader(write_zip(tmp_path / "missing_imu_sensor_yaml.zip", members)).load_sequence()
+
+    assert result.imu_calibration is None
+
+
+def test_invalid_imu_noise_and_matrix_fields_retain_source_provenance(tmp_path):
+    members = valid_members()
+    members["mav0/imu0/sensor.yaml"] = IMU_SENSOR.replace(
+        "gyroscope_noise_density: 1.6968e-04",
+        "gyroscope_noise_density: nan",
+    ).encode()
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "invalid_imu_noise.zip", members)).load_sequence()
+
+    noise = error.value.source_values["gyroscope_noise_density"]
+    assert noise.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert noise.raw_text == " nan"
+    assert noise.parsed_value is None
+
+    members = valid_members()
+    members["mav0/imu0/sensor.yaml"] = IMU_SENSOR.replace(
+        "         0.0, 0.0, 0.0, 1.0]",
+        "         0.0, 0.0, 0.0]",
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "invalid_imu_matrix.zip", members)).load_sequence()
+    imu = result.imu_calibration
+    assert imu is not None
+    assert imu.source_values["T_BS"].outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert imu.source_values["T_BS"].source_member == "mav0/imu0/sensor.yaml"
+    assert imu.extrinsic_body_from_imu.status == "UNAVAILABLE"
+    imu_extrinsic = imu.component_evidence["imu.extrinsic"]
+    assert imu_extrinsic.presence == CalibrationPresenceStatus.PRESENT
+    assert imu_extrinsic.parse_status == CalibrationParseStatus.INVALID
+    assert imu_extrinsic.structure_status == CalibrationStructureStatus.NOT_ASSESSED
 
 
 def test_missing_csv_files_are_reported_without_fabrication(tmp_path):
@@ -642,3 +1062,221 @@ def test_sync_partitions_every_camera_frame_and_matches_integrity(tmp_path):
     assert sorted(categorized) == sorted(expected)
     assert len(categorized) == len(set(categorized)) == len(expected)
     assert result.integrity.unmatched_stereo == sync.unmatched_records
+
+
+def test_same_timestamp_across_streams_is_not_a_cross_stream_duplicate(tmp_path):
+    members = valid_members()
+    set_camera_records(members, "cam0", [("100", "cam0_100.png")])
+    set_camera_records(members, "cam1", [("100", "cam1_100.png")])
+
+    result = EuRoCZipReader(write_zip(tmp_path / "cross_stream_overlap.zip", members)).load_sequence()
+
+    assert result.camera_diagnostics["cam0"].duplicate_timestamp_records == ()
+    assert result.camera_diagnostics["cam1"].duplicate_timestamp_records == ()
+    assert result.integrity.duplicate_timestamp_records == ()
+    assert result.camera_diagnostics["cam0"].stream_identity.stream_id == "cam0"
+    assert result.camera_diagnostics["cam1"].stream_identity.stream_id == "cam1"
+
+
+def test_duplicate_timestamp_is_stream_qualified(tmp_path):
+    members = valid_members()
+    set_camera_records(members, "cam0", [("100", "a.png"), ("100", "b.png")])
+
+    result = EuRoCZipReader(write_zip(tmp_path / "stream_duplicate.zip", members)).load_sequence()
+
+    duplicate = result.camera_diagnostics["cam0"].duplicate_timestamp_records[0]
+    assert duplicate.timestamp_ns == 100
+    assert duplicate.source_rows == (1, 2)
+    assert duplicate.stream.source_stream_name == "cam0"
+    assert duplicate.stream.sequence.sequence_id == "stream_duplicate"
+
+
+def test_malformed_camera_row_timestamp_participates_in_duplicate_group(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/data.csv"] = (
+        "#timestamp [ns],filename\n"
+        "100,\n"
+        "100,100.png,extra\n"
+        "100,100.png\n"
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "malformed_camera_duplicate.zip", members)).load_sequence()
+    diagnostics = result.camera_diagnostics["cam0"]
+
+    assert diagnostics.malformed_rows == (1, 2)
+    assert [frame.source_index for frame in result.camera_frames["cam0"]] == [3]
+    assert len(diagnostics.duplicate_timestamp_records) == 1
+    duplicate = diagnostics.duplicate_timestamp_records[0]
+    assert duplicate.timestamp_ns == 100
+    assert duplicate.source_rows == (1, 2, 3)
+    assert duplicate.stream.source_stream_name == "cam0"
+    assert duplicate.stream.sequence.sequence_id == "malformed_camera_duplicate"
+    assert duplicate.stream.sequence.dataset.dataset_namespace == "euroc_mav"
+    assert diagnostics.duplicate_timestamps == tuple(sorted({
+        record.timestamp_ns for record in diagnostics.duplicate_timestamp_records
+    }))
+
+
+def test_malformed_imu_row_timestamp_participates_in_duplicate_group(tmp_path):
+    members = valid_members()
+    members["mav0/imu0/data.csv"] = (
+        "#timestamp [ns],w_RS_S_x,w_RS_S_y,w_RS_S_z,a_RS_S_x,a_RS_S_y,a_RS_S_z\n"
+        "100,0.1,0.2\n"
+        "100,0.1,0.2,0.3,9.8,0.0,0.0\n"
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "malformed_imu_duplicate.zip", members)).load_sequence()
+    diagnostics = result.imu_diagnostics
+
+    assert diagnostics.malformed_rows == (1,)
+    assert len(diagnostics.duplicate_timestamp_records) == 1
+    duplicate = diagnostics.duplicate_timestamp_records[0]
+    assert duplicate.timestamp_ns == 100
+    assert duplicate.source_rows == (1, 2)
+    assert duplicate.stream.source_stream_name == "imu0"
+    assert duplicate.stream.sequence.sequence_id == "malformed_imu_duplicate"
+    assert diagnostics.duplicate_timestamps == tuple(sorted({
+        record.timestamp_ns for record in diagnostics.duplicate_timestamp_records
+    }))
+
+
+def test_malformed_ground_truth_row_timestamp_participates_in_duplicate_group(tmp_path):
+    members = valid_members()
+    valid_gt_row = valid_members()["mav0/state_groundtruth_estimate0/data.csv"].decode().splitlines()[1]
+    members["mav0/state_groundtruth_estimate0/data.csv"] = (
+        "#timestamp,p_RS_R_x,p_RS_R_y,p_RS_R_z,q_RS_w,q_RS_x,q_RS_y,q_RS_z,v_RS_R_x,v_RS_R_y,v_RS_R_z,b_w_RS_S_x,b_w_RS_S_y,b_w_RS_S_z,b_a_RS_S_x,b_a_RS_S_y,b_a_RS_S_z\n"
+        "100,1,2\n"
+        + valid_gt_row
+        + "\n"
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "malformed_gt_duplicate.zip", members)).load_sequence()
+    diagnostics = result.ground_truth_diagnostics
+
+    assert diagnostics.malformed_rows == (1,)
+    assert len(diagnostics.duplicate_timestamp_records) == 1
+    duplicate = diagnostics.duplicate_timestamp_records[0]
+    assert duplicate.timestamp_ns == 100
+    assert duplicate.source_rows == (1, 2)
+    assert duplicate.stream.source_stream_name == "state_groundtruth_estimate0"
+    assert duplicate.stream.sequence.sequence_id == "malformed_gt_duplicate"
+    assert diagnostics.duplicate_timestamps == tuple(sorted({
+        record.timestamp_ns for record in diagnostics.duplicate_timestamp_records
+    }))
+
+
+def test_malformed_timestamp_row_participates_in_regression_with_source_provenance(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/data.csv"] = (
+        "#timestamp [ns],filename\n"
+        "200,200.png,extra\n"
+        "bad,bad.png\n"
+        "100,100.png,extra\n"
+        "50,50.png\n"
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "malformed_camera_regression.zip", members)).load_sequence()
+    diagnostics = result.camera_diagnostics["cam0"]
+
+    assert diagnostics.malformed_rows == (1, 3)
+    assert diagnostics.invalid_timestamp_rows == (2,)
+    assert len(diagnostics.timestamp_regression_records) == 2
+    first, second = diagnostics.timestamp_regression_records
+    assert (first.previous_source_row, first.previous_timestamp_ns) == (1, 200)
+    assert (first.current_source_row, first.current_timestamp_ns) == (3, 100)
+    assert (second.previous_source_row, second.previous_timestamp_ns) == (3, 100)
+    assert (second.current_source_row, second.current_timestamp_ns) == (4, 50)
+    assert first.stream == second.stream
+    assert first.stream.sequence.sequence_id == "malformed_camera_regression"
+
+
+def test_timestamp_diagnostics_are_deterministic_and_do_not_merge_streams(tmp_path):
+    members = valid_members()
+    set_camera_records(members, "cam0", [
+        ("200", "cam0_200_a.png"),
+        ("100", "cam0_100_a.png"),
+        ("200", "cam0_200_b.png"),
+        ("100", "cam0_100_b.png"),
+    ])
+    set_camera_records(members, "cam1", [
+        ("100", "cam1_100_a.png"),
+        ("100", "cam1_100_b.png"),
+    ])
+    members["mav0/imu0/data.csv"] = (
+        "#timestamp [ns],w_RS_S_x,w_RS_S_y,w_RS_S_z,a_RS_S_x,a_RS_S_y,a_RS_S_z\n"
+        "200,0.1,0.2,0.3,9.8,0.0,0.0\n"
+        "100,0.1,0.2,0.3,9.8,0.0,0.0\n"
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "deterministic_timestamp_groups.zip", members)).load_sequence()
+
+    cam0_diagnostics = result.camera_diagnostics["cam0"]
+    camera_records = cam0_diagnostics.duplicate_timestamp_records
+    assert [(record.timestamp_ns, record.source_rows) for record in camera_records] == [
+        (100, (2, 4)),
+        (200, (1, 3)),
+    ]
+    cam1_diagnostics = result.camera_diagnostics["cam1"]
+    assert [(record.timestamp_ns, record.source_rows) for record in cam1_diagnostics.duplicate_timestamp_records] == [
+        (100, (1, 2)),
+    ]
+    aggregate = result.integrity.duplicate_timestamp_records
+    assert [(record.stream.stream_id, record.timestamp_ns, record.source_rows) for record in aggregate] == [
+        ("cam0", 100, (2, 4)),
+        ("cam0", 200, (1, 3)),
+        ("cam1", 100, (1, 2)),
+    ]
+    assert cam0_diagnostics.duplicate_timestamps == tuple(sorted({
+        record.timestamp_ns for record in cam0_diagnostics.duplicate_timestamp_records
+    })) == (100, 200)
+    assert cam1_diagnostics.duplicate_timestamps == tuple(sorted({
+        record.timestamp_ns for record in cam1_diagnostics.duplicate_timestamp_records
+    })) == (100,)
+    assert result.integrity.duplicate_timestamps == tuple(sorted({
+        record.timestamp_ns for record in aggregate
+    })) == (100, 200)
+
+    cam0_regressions = cam0_diagnostics.timestamp_regression_records
+    imu_diagnostics = result.imu_diagnostics
+    imu_regressions = imu_diagnostics.timestamp_regression_records
+    assert [record.current_source_row for record in cam0_regressions] == [2, 4]
+    assert [record.current_source_row for record in imu_regressions] == [2]
+    assert cam0_diagnostics.non_monotonic_source_indices == tuple(sorted({
+        record.current_source_row for record in cam0_regressions
+    })) == (2, 4)
+    assert imu_diagnostics.non_monotonic_source_indices == tuple(sorted({
+        record.current_source_row for record in imu_regressions
+    })) == (2,)
+    assert result.integrity.non_monotonic_rows == tuple(sorted({
+        record.current_source_row
+        for record in result.integrity.timestamp_regression_records
+    })) == (2, 4)
+    assert [record.stream.stream_id for record in result.integrity.timestamp_regression_records] == [
+        "cam0", "cam0", "imu0",
+    ]
+    assert all(
+        record.stream.sequence.dataset.dataset_namespace == "euroc_mav"
+        and record.stream.sequence.sequence_id == "deterministic_timestamp_groups"
+        for record in aggregate
+    )
+    assert len([
+        record for record in aggregate
+        if record.timestamp_ns == 100
+    ]) == 2
+    assert [record.stream.stream_id for record in result.integrity.timestamp_regression_records if record.current_source_row == 2] == [
+        "cam0", "imu0",
+    ]
+
+
+def test_invalid_and_missing_timestamps_are_excluded_from_numeric_groups(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/data.csv"] = (
+        "#timestamp [ns],filename\n"
+        "100,100.png\n"
+        "bad,bad.png\n"
+        ",missing.png\n"
+        "100,duplicate.png\n"
+    ).encode()
+    result = EuRoCZipReader(write_zip(tmp_path / "invalid_timestamp_groups.zip", members)).load_sequence()
+    diagnostics = result.camera_diagnostics["cam0"]
+
+    assert diagnostics.invalid_timestamp_rows == (2, 3)
+    assert [(record.timestamp_ns, record.source_rows) for record in diagnostics.duplicate_timestamp_records] == [
+        (100, (1, 4)),
+    ]
+    assert diagnostics.timestamp_regression_records == ()

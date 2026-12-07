@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Mapping, Optional, Tuple
@@ -10,6 +12,24 @@ import numpy as np
 from ..geometry.projection import validate_intrinsics
 from ..geometry.transforms import SE3, validate_finite_array, validate_homogeneous_transform
 from ..geometry.validation import normalize_quaternion, quaternion_to_rotation_matrix
+from .contracts import (
+    CalibrationComponentEvidence,
+    CalibrationFrameClaim,
+    CalibrationFrameSemanticsStatus,
+    CalibrationParseStatus,
+    CalibrationPresenceStatus,
+    CalibrationScientificStatus,
+    CalibrationSourceReference,
+    CalibrationStructureStatus,
+    CalibrationUnitStatus,
+    DuplicateTimestampDiagnostic,
+    ExactTimestampMetadata,
+    RecordIdentity,
+    DatasetIdentity,
+    SequenceIdentity,
+    SourceLocation,
+    TimestampRegressionDiagnostic,
+)
 
 
 def _readonly_copy(value: np.ndarray, *, shape: Tuple[int, ...], name: str) -> np.ndarray:
@@ -41,6 +61,425 @@ def asl_quaternion_to_saru_wxyz(source_quaternion_wxyz: np.ndarray) -> np.ndarra
     return converted
 
 
+class EuRoCCalibrationParseOutcome(str, Enum):
+    MISSING = "MISSING"
+    PARSED = "PARSED"
+    INVALID = "INVALID"
+
+
+class EuRoCCalibrationValueKind(str, Enum):
+    STRING = "STRING"
+    FLOAT = "FLOAT"
+    INTEGER_ARRAY = "INTEGER_ARRAY"
+    FLOAT_ARRAY = "FLOAT_ARRAY"
+    TRANSFORM_4X4 = "TRANSFORM_4X4"
+
+
+def _parse_calibration_source_text(
+    raw_text: str,
+    value_kind: EuRoCCalibrationValueKind,
+    expected_length: Optional[int],
+) -> object:
+    text = raw_text.strip()
+    if not text:
+        raise ValueError("Source value is empty or whitespace-only.")
+
+    if value_kind == EuRoCCalibrationValueKind.STRING:
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+            text = text[1:-1]
+        if not text:
+            raise ValueError("Source string is empty.")
+        return text
+
+    if value_kind == EuRoCCalibrationValueKind.FLOAT:
+        value = float(text)
+        if not np.isfinite(value):
+            raise ValueError("Source number is not finite.")
+        return value
+
+    if value_kind == EuRoCCalibrationValueKind.TRANSFORM_4X4:
+        columns = re.search(r"(?m)^\s*cols:\s*(\d+)\s*$", raw_text)
+        rows = re.search(r"(?m)^\s*rows:\s*(\d+)\s*$", raw_text)
+        data = re.search(r"(?m)^\s*data:\s*\[([^\]]*)\]", raw_text)
+        if columns is None or rows is None or data is None:
+            raise ValueError("T_BS must contain cols, rows, and data fields.")
+        if int(columns.group(1)) != 4 or int(rows.group(1)) != 4:
+            raise ValueError("T_BS must declare four columns and four rows.")
+        try:
+            components = [float(component.strip()) for component in data.group(1).split(",")]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("T_BS contains a non-numeric value.") from exc
+    else:
+        if not (text.startswith("[") and text.endswith("]")):
+            raise ValueError("Array source value must use bracket notation.")
+        content = text[1:-1].strip()
+        raw_components = [] if not content else content.split(",")
+        if value_kind == EuRoCCalibrationValueKind.INTEGER_ARRAY:
+            components = [int(component.strip()) for component in raw_components]
+        else:
+            components = [float(component.strip()) for component in raw_components]
+
+    if expected_length is not None and len(components) != expected_length:
+        raise ValueError(f"Expected {expected_length} values, received {len(components)}.")
+    if value_kind != EuRoCCalibrationValueKind.INTEGER_ARRAY:
+        if not all(np.isfinite(component) for component in components):
+            if value_kind == EuRoCCalibrationValueKind.TRANSFORM_4X4:
+                raise ValueError("T_BS contains a non-finite value.")
+            raise ValueError("Source array contains a non-finite value.")
+    return tuple(components)
+
+
+@dataclass(frozen=True)
+class EuRoCCalibrationSourceValue:
+    """One EuRoC YAML field with exact source text and parse-only evidence."""
+
+    source_member: str
+    source_key: str
+    raw_text: Optional[str]
+    outcome: EuRoCCalibrationParseOutcome
+    value_kind: EuRoCCalibrationValueKind
+    parsed_value: Optional[object] = None
+    reason: Optional[str] = None
+    expected_length: Optional[int] = None
+    source_location: Optional[SourceLocation] = None
+
+    @classmethod
+    def from_raw_text(
+        cls,
+        source_member: str,
+        source_key: str,
+        raw_text: Optional[str],
+        value_kind: EuRoCCalibrationValueKind,
+        expected_length: Optional[int] = None,
+        source_location: Optional[SourceLocation] = None,
+    ) -> "EuRoCCalibrationSourceValue":
+        if raw_text is None:
+            return cls(
+                source_member=source_member,
+                source_key=source_key,
+                raw_text=None,
+                outcome=EuRoCCalibrationParseOutcome.MISSING,
+                value_kind=value_kind,
+                reason="Source key is missing.",
+                expected_length=expected_length,
+                source_location=source_location,
+            )
+        try:
+            parsed = _parse_calibration_source_text(raw_text, value_kind, expected_length)
+        except (TypeError, ValueError, OverflowError) as exc:
+            return cls(
+                source_member=source_member,
+                source_key=source_key,
+                raw_text=raw_text,
+                outcome=EuRoCCalibrationParseOutcome.INVALID,
+                value_kind=value_kind,
+                reason=str(exc) or "Source value could not be parsed.",
+                expected_length=expected_length,
+                source_location=source_location,
+            )
+        return cls(
+            source_member=source_member,
+            source_key=source_key,
+            raw_text=raw_text,
+            outcome=EuRoCCalibrationParseOutcome.PARSED,
+            value_kind=value_kind,
+            parsed_value=parsed,
+            expected_length=expected_length,
+            source_location=source_location,
+        )
+
+    def __post_init__(self) -> None:
+        for name, value in (("source_member", self.source_member), ("source_key", self.source_key)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must not be empty or whitespace-only.")
+        if not isinstance(self.outcome, EuRoCCalibrationParseOutcome):
+            raise ValueError("outcome must be an EuRoCCalibrationParseOutcome.")
+        if not isinstance(self.value_kind, EuRoCCalibrationValueKind):
+            raise ValueError("value_kind must be an EuRoCCalibrationValueKind.")
+        if self.source_location is not None:
+            if not isinstance(self.source_location, SourceLocation):
+                raise ValueError("source_location must be a SourceLocation or None.")
+            if self.source_location.member_path != self.source_member:
+                raise ValueError("source_location.member_path must match source_member.")
+            if not self.source_location.field_path or self.source_location.field_path[-1] != self.source_key:
+                raise ValueError("source_location.field_path must end with source_key.")
+        if self.expected_length is not None and (
+            isinstance(self.expected_length, bool)
+            or not isinstance(self.expected_length, int)
+            or self.expected_length < 1
+        ):
+            raise ValueError("expected_length must be a positive integer or None.")
+
+        if self.outcome == EuRoCCalibrationParseOutcome.MISSING:
+            if self.raw_text is not None or self.parsed_value is not None:
+                raise ValueError("MISSING source values must not have raw_text or parsed_value.")
+            if not self.reason:
+                raise ValueError("MISSING source values require a reason.")
+            return
+
+        if not isinstance(self.raw_text, str):
+            raise ValueError("Present source values require raw_text.")
+        if self.outcome == EuRoCCalibrationParseOutcome.INVALID:
+            if self.parsed_value is not None:
+                raise ValueError("INVALID source values must not have parsed_value.")
+            if not self.reason:
+                raise ValueError("INVALID source values require a reason.")
+            return
+
+        if self.reason is not None:
+            raise ValueError("PARSED source values must not have a failure reason.")
+        try:
+            parsed = _parse_calibration_source_text(
+                self.raw_text,
+                self.value_kind,
+                self.expected_length,
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("PARSED source value has invalid raw_text.") from exc
+        if self.parsed_value != parsed:
+            raise ValueError("parsed_value is inconsistent with raw_text.")
+        object.__setattr__(self, "parsed_value", parsed)
+
+
+def _immutable_calibration_source_values(
+    values: Mapping[str, EuRoCCalibrationSourceValue],
+    *,
+    name: str,
+) -> Mapping[str, EuRoCCalibrationSourceValue]:
+    if not isinstance(values, Mapping):
+        raise ValueError(f"{name} must be a mapping.")
+    copied: dict[str, EuRoCCalibrationSourceValue] = {}
+    for key, value in values.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{name} keys must be non-empty strings.")
+        if not isinstance(value, EuRoCCalibrationSourceValue):
+            raise ValueError(f"{name} values must be EuRoCCalibrationSourceValue records.")
+        if key != value.source_key:
+            raise ValueError(f"{name} key must match each source value's source_key.")
+        copied[key] = value
+    return MappingProxyType(copied)
+
+
+def _immutable_evidence_mapping(
+    values: Mapping[str, CalibrationComponentEvidence],
+    *,
+    name: str,
+) -> Mapping[str, CalibrationComponentEvidence]:
+    if not isinstance(values, Mapping):
+        raise ValueError(f"{name} must be a mapping.")
+    copied: dict[str, CalibrationComponentEvidence] = {}
+    items = tuple(values.items())
+    if any(not isinstance(key, str) or not key.strip() for key, _ in items):
+        raise ValueError(f"{name} keys must be non-empty strings.")
+    for key, value in sorted(items, key=lambda item: item[0]):
+        if not isinstance(value, CalibrationComponentEvidence):
+            raise ValueError(f"{name} values must be CalibrationComponentEvidence records.")
+        if key != value.component_id:
+            raise ValueError(f"{name} key must match each component_id.")
+        copied[key] = value
+    return MappingProxyType(copied)
+
+
+def _source_value_component_evidence(
+    component_id: str,
+    source_value: EuRoCCalibrationSourceValue,
+    *,
+    structure_status: CalibrationStructureStatus = CalibrationStructureStatus.NOT_ASSESSED,
+    structure_reason: Optional[str] = None,
+    expected_value: Optional[object] = None,
+    structural_check_performed: bool = False,
+    unit_status: CalibrationUnitStatus = CalibrationUnitStatus.UNKNOWN,
+    unit: Optional[str] = None,
+    frame_claim: Optional[CalibrationFrameClaim] = None,
+) -> CalibrationComponentEvidence:
+    source = CalibrationSourceReference(
+        source_identifier=source_value.source_member,
+        field_path=source_value.source_key,
+        location=source_value.source_location,
+    )
+    source_provenance = (source,)
+    if source_value.outcome == EuRoCCalibrationParseOutcome.MISSING:
+        presence = CalibrationPresenceStatus.MISSING
+        parse_status = CalibrationParseStatus.NOT_ATTEMPTED
+        parse_reason = None
+        structure_status = CalibrationStructureStatus.NOT_ASSESSED
+        structure_reason = None
+    elif source_value.outcome == EuRoCCalibrationParseOutcome.INVALID:
+        presence = CalibrationPresenceStatus.PRESENT
+        parse_status = CalibrationParseStatus.INVALID
+        parse_reason = source_value.reason or "Source value is invalid."
+        structure_status = CalibrationStructureStatus.NOT_ASSESSED
+        structure_reason = None
+    else:
+        presence = CalibrationPresenceStatus.PRESENT
+        parse_status = CalibrationParseStatus.PARSED
+        parse_reason = None
+        if structural_check_performed:
+            if source_value.parsed_value == expected_value:
+                structure_status = CalibrationStructureStatus.VALID
+                structure_reason = None
+            else:
+                structure_status = CalibrationStructureStatus.INVALID
+                structure_reason = "Parsed source value does not match the validated calibration component."
+    return CalibrationComponentEvidence(
+        component_id=component_id,
+        presence=presence,
+        parse_status=parse_status,
+        structure_status=structure_status,
+        unit_status=unit_status,
+        unit=unit,
+        frame_semantics_status=(
+            CalibrationFrameSemanticsStatus.SOURCE_DECLARED
+            if frame_claim is not None
+            else CalibrationFrameSemanticsStatus.UNKNOWN
+        ),
+        frame_claim=frame_claim,
+        scientific_status=CalibrationScientificStatus.UNASSESSED,
+        source_provenance=source_provenance,
+        parse_reason=parse_reason,
+        structure_reason=structure_reason,
+    )
+
+
+def _camera_component_evidence(
+    source_values: Mapping[str, EuRoCCalibrationSourceValue],
+    *,
+    intrinsics: Optional[np.ndarray] = None,
+    distortion_coefficients: Optional[np.ndarray] = None,
+    original_dimensions: Optional[tuple[int, int]] = None,
+    extrinsic: Optional[np.ndarray] = None,
+    structural_failure: Optional[tuple[str, str]] = None,
+) -> dict[str, CalibrationComponentEvidence]:
+    result: dict[str, CalibrationComponentEvidence] = {}
+    specifications = (
+        ("intrinsics", "camera.intrinsics"),
+        ("distortion_model", "camera.distortion_model"),
+        ("distortion_coefficients", "camera.distortion_coefficients"),
+        ("resolution", "camera.original_dimensions"),
+        ("T_BS", "camera.extrinsic"),
+    )
+    for source_key, component_id in specifications:
+        source_value = source_values.get(source_key)
+        if source_value is None:
+            continue
+        expected_value: Optional[object] = None
+        structural_check_performed = False
+        if source_key == "intrinsics" and intrinsics is not None:
+            expected_value = (
+                float(intrinsics[0, 0]),
+                float(intrinsics[1, 1]),
+                float(intrinsics[0, 2]),
+                float(intrinsics[1, 2]),
+            )
+            structural_check_performed = True
+        elif source_key == "distortion_coefficients" and distortion_coefficients is not None:
+            expected_value = tuple(float(value) for value in distortion_coefficients)
+            structural_check_performed = True
+        elif source_key == "resolution" and original_dimensions is not None:
+            expected_value = original_dimensions
+            structural_check_performed = True
+        elif source_key == "T_BS" and extrinsic is not None:
+            expected_value = tuple(float(value) for value in np.asarray(extrinsic).reshape(-1))
+            structural_check_performed = True
+
+        frame_claim = None
+        if source_key == "T_BS" and source_value.outcome != EuRoCCalibrationParseOutcome.MISSING:
+            frame_claim = CalibrationFrameClaim(convention="T_BS")
+        failure_reason = (
+            structural_failure[1]
+            if structural_failure is not None and structural_failure[0] == component_id
+            else None
+        )
+        result[component_id] = _source_value_component_evidence(
+            component_id,
+            source_value,
+            structure_status=(
+                CalibrationStructureStatus.INVALID
+                if failure_reason is not None
+                else CalibrationStructureStatus.NOT_ASSESSED
+            ),
+            structure_reason=failure_reason,
+            expected_value=expected_value,
+            structural_check_performed=structural_check_performed and failure_reason is None,
+            frame_claim=frame_claim,
+        )
+    return result
+
+
+def _imu_component_evidence(
+    source_values: Mapping[str, EuRoCCalibrationSourceValue],
+    *,
+    extrinsic: Optional[EuRoCSensorExtrinsic] = None,
+    nominal_frequency_hz: Optional[float] = None,
+    gyroscope_noise_parameters: Optional[Mapping[str, float]] = None,
+    accelerometer_noise_parameters: Optional[Mapping[str, float]] = None,
+    structural_failure: Optional[tuple[str, str]] = None,
+) -> dict[str, CalibrationComponentEvidence]:
+    result: dict[str, CalibrationComponentEvidence] = {}
+    source_to_component = (
+        ("T_BS", "imu.extrinsic"),
+        ("rate_hz", "imu.nominal_frequency"),
+        ("gyroscope_noise_density", "imu.gyroscope_noise_density"),
+        ("gyroscope_random_walk", "imu.gyroscope_random_walk"),
+        ("accelerometer_noise_density", "imu.accelerometer_noise_density"),
+        ("accelerometer_random_walk", "imu.accelerometer_random_walk"),
+    )
+    for source_key, component_id in source_to_component:
+        source_value = source_values.get(source_key)
+        if source_value is None:
+            continue
+        expected_value: Optional[object] = None
+        structural_check_performed = False
+        if source_key == "T_BS" and extrinsic is not None and extrinsic.transform_destination_from_source is not None:
+            expected_value = tuple(
+                float(value)
+                for value in np.asarray(extrinsic.transform_destination_from_source).reshape(-1)
+            )
+            structural_check_performed = True
+        elif source_key == "rate_hz" and nominal_frequency_hz is not None and source_value.outcome == EuRoCCalibrationParseOutcome.PARSED:
+            expected_value = float(nominal_frequency_hz)
+            structural_check_performed = True
+        elif source_key in {"gyroscope_noise_density", "gyroscope_random_walk"}:
+            if gyroscope_noise_parameters is not None and source_key in gyroscope_noise_parameters:
+                expected_value = float(gyroscope_noise_parameters[source_key])
+                structural_check_performed = True
+        elif source_key in {"accelerometer_noise_density", "accelerometer_random_walk"}:
+            if accelerometer_noise_parameters is not None and source_key in accelerometer_noise_parameters:
+                expected_value = float(accelerometer_noise_parameters[source_key])
+                structural_check_performed = True
+
+        frame_claim = None
+        if source_key == "T_BS" and source_value.outcome != EuRoCCalibrationParseOutcome.MISSING:
+            frame_claim = CalibrationFrameClaim(convention="T_BS")
+        unit_status = CalibrationUnitStatus.UNKNOWN
+        unit = None
+        if source_key == "rate_hz" and source_value.outcome != EuRoCCalibrationParseOutcome.MISSING:
+            unit_status = CalibrationUnitStatus.SOURCE_DECLARED
+            unit = "Hz"
+
+        failure_reason = (
+            structural_failure[1]
+            if structural_failure is not None and structural_failure[0] == component_id
+            else None
+        )
+        result[component_id] = _source_value_component_evidence(
+            component_id,
+            source_value,
+            structure_status=(
+                CalibrationStructureStatus.INVALID
+                if failure_reason is not None
+                else CalibrationStructureStatus.NOT_ASSESSED
+            ),
+            structure_reason=failure_reason,
+            expected_value=expected_value,
+            structural_check_performed=structural_check_performed and failure_reason is None,
+            unit_status=unit_status,
+            unit=unit,
+            frame_claim=frame_claim,
+        )
+    return result
+
+
 @dataclass(frozen=True)
 class EuRoCTimestampMetadata:
     raw_token: str
@@ -49,6 +488,8 @@ class EuRoCTimestampMetadata:
     parse_status: str
     integrity_flags: tuple[str, ...] = ()
     reason: Optional[str] = None
+    record_identity: Optional[RecordIdentity] = None
+    exact_timestamp: Optional[ExactTimestampMetadata] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.raw_token, str):
@@ -72,6 +513,21 @@ class EuRoCTimestampMetadata:
             raise ValueError("Unexpected timestamp integrity flag.")
         if len(flags) != len(set(flags)):
             raise ValueError("Timestamp integrity flags must be unique.")
+        if self.record_identity is not None:
+            if not isinstance(self.record_identity, RecordIdentity):
+                raise ValueError("record_identity must be a RecordIdentity or None.")
+            if self.record_identity.source_row != self.source_row:
+                raise ValueError("record_identity.source_row must match timestamp.source_row.")
+        if self.exact_timestamp is not None:
+            if not isinstance(self.exact_timestamp, ExactTimestampMetadata):
+                raise ValueError("exact_timestamp must be ExactTimestampMetadata or None.")
+            if self.exact_timestamp.source_record != self.record_identity:
+                raise ValueError("exact_timestamp.source_record must match record_identity.")
+            if self.exact_timestamp.raw_token != self.raw_token:
+                if not (self.raw_token == "" and self.exact_timestamp.raw_token is None):
+                    raise ValueError("exact_timestamp.raw_token must match raw_token.")
+            if self.exact_timestamp.value != self.parsed_ns:
+                raise ValueError("exact_timestamp.value must match parsed_ns.")
         object.__setattr__(self, "integrity_flags", flags)
 
 
@@ -94,6 +550,8 @@ class EuRoCSequenceMetadata:
     archive_path: Path
     archive_format: str
     bag_path: Optional[Path] = None
+    dataset_identity: Optional[DatasetIdentity] = None
+    sequence_identity: Optional[SequenceIdentity] = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -106,6 +564,13 @@ class EuRoCSequenceMetadata:
             raise ValueError("archive_format must not be empty.")
         if self.bag_path is not None and not isinstance(self.bag_path, Path):
             raise ValueError("bag_path must be a pathlib.Path or None.")
+        if self.dataset_identity is not None and not isinstance(self.dataset_identity, DatasetIdentity):
+            raise ValueError("dataset_identity must be a DatasetIdentity or None.")
+        if self.sequence_identity is not None:
+            if not isinstance(self.sequence_identity, SequenceIdentity):
+                raise ValueError("sequence_identity must be a SequenceIdentity or None.")
+            if self.dataset_identity is not None and self.sequence_identity.dataset != self.dataset_identity:
+                raise ValueError("sequence_identity.dataset must match dataset_identity.")
 
 
 @dataclass(frozen=True)
@@ -123,6 +588,8 @@ class EuRoCCameraCalibration:
     source: str
     status: str
     reason: Optional[str] = None
+    source_values: Mapping[str, EuRoCCalibrationSourceValue] = field(default_factory=dict)
+    component_evidence: Optional[Mapping[str, CalibrationComponentEvidence]] = None
 
     def __post_init__(self) -> None:
         if self.camera_name not in {"cam0", "cam1"}:
@@ -173,6 +640,26 @@ class EuRoCCameraCalibration:
         object.__setattr__(self, "extrinsic_body_from_camera", extrinsic)
         if self.status not in {"AVAILABLE", "INVALID", "UNAVAILABLE", "INCOMPATIBLE"}:
             raise ValueError(f"Unsupported calibration status '{self.status}'.")
+        source_values = _immutable_calibration_source_values(self.source_values, name="source_values")
+        object.__setattr__(self, "source_values", source_values)
+        component_evidence = self.component_evidence
+        if component_evidence is None:
+            component_evidence = (
+                _camera_component_evidence(
+                    source_values,
+                    intrinsics=original,
+                    distortion_coefficients=distortion,
+                    original_dimensions=(self.original_width, self.original_height),
+                    extrinsic=extrinsic,
+                )
+                if source_values
+                else {}
+            )
+        object.__setattr__(
+            self,
+            "component_evidence",
+            _immutable_evidence_mapping(component_evidence, name="component_evidence"),
+        )
 
 
 @dataclass(frozen=True)
@@ -219,15 +706,29 @@ class EuRoCIMUSample:
         if self.status not in {"VALID", "INVALID", "UNAVAILABLE"}:
             raise ValueError(f"Unsupported IMU sample status '{self.status}'.")
 
+    @property
+    def record_identity(self) -> Optional[RecordIdentity]:
+        return self.timestamp.record_identity
+
 
 @dataclass(frozen=True)
 class EuRoCIMUCalibration:
+    """Legacy IMU calibration values plus source parse evidence.
+
+    ``source_values`` records source parsing only. In particular, legacy
+    ``nominal_frequency_hz`` may retain the reader's 200 Hz fallback when the
+    source ``rate_hz`` value is MISSING or INVALID; that fallback is not source
+    metadata and is not scientific verification.
+    """
+
     extrinsic_body_from_imu: EuRoCSensorExtrinsic
     nominal_frequency_hz: float
     gyroscope_noise_parameters: Optional[Mapping[str, float]]
     accelerometer_noise_parameters: Optional[Mapping[str, float]]
     source: str
     status: str
+    source_values: Mapping[str, EuRoCCalibrationSourceValue] = field(default_factory=dict)
+    component_evidence: Optional[Mapping[str, CalibrationComponentEvidence]] = None
 
     def __post_init__(self) -> None:
         if not np.isfinite(self.nominal_frequency_hz) or self.nominal_frequency_hz <= 0:
@@ -260,6 +761,26 @@ class EuRoCIMUCalibration:
 
         if self.status not in {"AVAILABLE", "INVALID", "UNAVAILABLE"}:
             raise ValueError(f"Unsupported IMU calibration status '{self.status}'.")
+        source_values = _immutable_calibration_source_values(self.source_values, name="source_values")
+        object.__setattr__(self, "source_values", source_values)
+        component_evidence = self.component_evidence
+        if component_evidence is None:
+            component_evidence = (
+                _imu_component_evidence(
+                    source_values,
+                    extrinsic=self.extrinsic_body_from_imu,
+                    nominal_frequency_hz=self.nominal_frequency_hz,
+                    gyroscope_noise_parameters=gyro,
+                    accelerometer_noise_parameters=accel,
+                )
+                if source_values
+                else {}
+            )
+        object.__setattr__(
+            self,
+            "component_evidence",
+            _immutable_evidence_mapping(component_evidence, name="component_evidence"),
+        )
 
 
 @dataclass(frozen=True)
@@ -336,6 +857,10 @@ class EuRoCSourcePose:
         object.__setattr__(self, "position_source_in_reference_m", position)
         object.__setattr__(self, "raw_quaternion_source_to_reference_asl_wxyz", raw_quaternion)
         object.__setattr__(self, "quaternion_source_to_reference_saru_wxyz", converted_quaternion)
+
+    @property
+    def record_identity(self) -> Optional[RecordIdentity]:
+        return self.timestamp.record_identity
 
 
 @dataclass(frozen=True)
@@ -494,6 +1019,10 @@ class EuRoCCameraFrame:
         if isinstance(self.original_height, bool) or not isinstance(self.original_height, int) or self.original_height <= 0:
             raise ValueError("original_height must be a positive integer.")
 
+    @property
+    def record_identity(self) -> Optional[RecordIdentity]:
+        return self.timestamp.record_identity
+
 
 @dataclass(frozen=True)
 class EuRoCImageRecord:
@@ -502,6 +1031,7 @@ class EuRoCImageRecord:
     raw_timestamp: str
     parsed_timestamp_ns: Optional[int]
     expected_archive_member: str
+    record_identity: Optional[RecordIdentity] = None
 
     def __post_init__(self) -> None:
         if self.camera_name not in {"cam0", "cam1"}:
@@ -518,6 +1048,11 @@ class EuRoCImageRecord:
             raise ValueError("parsed_timestamp_ns must be a non-negative integer or None.")
         if not self.expected_archive_member:
             raise ValueError("expected_archive_member must not be empty.")
+        if self.record_identity is not None:
+            if not isinstance(self.record_identity, RecordIdentity):
+                raise ValueError("record_identity must be a RecordIdentity or None.")
+            if self.record_identity.source_row != self.source_row:
+                raise ValueError("record_identity.source_row must match source_row.")
 
 
 @dataclass(frozen=True)
@@ -739,6 +1274,18 @@ class EuRoCStereoSyncResult:
 class EuRoCIntegrityDiagnostics:
     """Aggregate source-qualified issues, with missing images kept separate.
 
+    Structured duplicate and regression records are canonical. The legacy
+    ``duplicate_timestamps`` and ``non_monotonic_rows`` fields are lossy
+    sequence-level projections that discard stream attribution. Reader-produced
+    values are derived from the structured records; constructor-supplied values
+    remain untouched for compatibility. External consumer compatibility has not
+    been established, and legacy fields must not drive scientific reporting or
+    authoritative evaluation.
+
+    ``duplicate_timestamps`` and ``non_monotonic_rows`` are legacy value-only
+    projections that may merge equal values or row numbers across streams.
+    The structured timestamp diagnostic records are authoritative.
+
     ``invalid_rows`` contains one reference per affected stream row and is the
     union of ``invalid_timestamp_rows`` and ``malformed_values``. Missing image
     references are not invalid rows; their tuple preserves each camera CSV row.
@@ -756,6 +1303,8 @@ class EuRoCIntegrityDiagnostics:
     missing_camera_csvs: tuple[EuRoCMissingCameraCSV, ...] = ()
     duplicate_image_records: tuple[EuRoCDuplicateImageRecord, ...] = ()
     orphan_image_records: tuple[EuRoCOrphanImageRecord, ...] = ()
+    duplicate_timestamp_records: tuple[DuplicateTimestampDiagnostic, ...] = ()
+    timestamp_regression_records: tuple[TimestampRegressionDiagnostic, ...] = ()
 
     def __post_init__(self) -> None:
         integer_fields = (
@@ -777,6 +1326,8 @@ class EuRoCIntegrityDiagnostics:
             ("duplicate_image_records", self.duplicate_image_records, EuRoCDuplicateImageRecord),
             ("orphan_image_records", self.orphan_image_records, EuRoCOrphanImageRecord),
             ("unmatched_stereo", self.unmatched_stereo, EuRoCStereoFrameIssue),
+            ("duplicate_timestamp_records", self.duplicate_timestamp_records, DuplicateTimestampDiagnostic),
+            ("timestamp_regression_records", self.timestamp_regression_records, TimestampRegressionDiagnostic),
         )
         for name, value, record_type in record_fields:
             if not isinstance(value, tuple):

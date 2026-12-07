@@ -5,10 +5,25 @@ import pytest
 
 from drone3d.geometry import quaternion_to_rotation_matrix
 from drone3d.datasets import (
+    DatasetIdentity,
+    DuplicateTimestampDiagnostic,
+    ExactTimestampMetadata,
+    RecordIdentity,
+    SequenceIdentity,
+    StreamIdentity,
+    TimestampEpoch,
+    TimestampEpochStatus,
+    TimestampParseStatus,
+    TimestampRegressionDiagnostic,
+    TimestampSynchronizationStatus,
+    TimestampUnit,
     asl_quaternion_to_saru_wxyz,
     EuRoCAmbiguousStereoGroup,
     EuRoCCameraCalibration,
     EuRoCCameraFrame,
+    EuRoCCalibrationParseOutcome,
+    EuRoCCalibrationSourceValue,
+    EuRoCCalibrationValueKind,
     EuRoCDuplicateImageRecord,
     EuRoCDerivedCameraPose,
     EuRoCGroundTruthPose,
@@ -22,6 +37,7 @@ from drone3d.datasets import (
     EuRoCSensorExtrinsic,
     EuRoCSourcePose,
     EuRoCSourceRow,
+    EuRoCStreamDiagnostics,
     EuRoCStereoFrameIssue,
     EuRoCStereoSync,
     EuRoCStereoSyncResult,
@@ -313,6 +329,116 @@ def test_effective_calibration_dimension_and_distortion_validation():
         EuRoCCameraCalibration("cam0", out_of_bounds, None, np.zeros(4), "radial-tangential", 752, 480, None, None, np.eye(4), "sensor.yaml", "AVAILABLE")
 
 
+def test_calibration_source_value_preserves_raw_text_and_parsed_value():
+    parsed = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/cam0/sensor.yaml",
+        "intrinsics",
+        " [458.0, 457.0, 367.0, 248.0]",
+        EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        expected_length=4,
+    )
+    missing = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/cam0/sensor.yaml",
+        "distortion_model",
+        None,
+        EuRoCCalibrationValueKind.STRING,
+    )
+    empty = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/imu0/sensor.yaml",
+        "rate_hz",
+        "",
+        EuRoCCalibrationValueKind.FLOAT,
+    )
+    whitespace = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/imu0/sensor.yaml",
+        "rate_hz",
+        "   ",
+        EuRoCCalibrationValueKind.FLOAT,
+    )
+
+    assert parsed.outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert parsed.raw_text == " [458.0, 457.0, 367.0, 248.0]"
+    assert parsed.parsed_value == (458.0, 457.0, 367.0, 248.0)
+    assert missing.outcome == EuRoCCalibrationParseOutcome.MISSING
+    assert missing.raw_text is None and missing.parsed_value is None
+    assert empty.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert empty.raw_text == "" and empty.parsed_value is None
+    assert whitespace.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert whitespace.raw_text == "   " and whitespace.parsed_value is None
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "value_kind", "expected_length"),
+    [
+        ("[1, 2, 3]", EuRoCCalibrationValueKind.FLOAT_ARRAY, 4),
+        ("[1, 2, nan, 4]", EuRoCCalibrationValueKind.FLOAT_ARRAY, 4),
+        (
+            "cols: 4\nrows: 3\ndata: [1, 0, 0, 0]",
+            EuRoCCalibrationValueKind.TRANSFORM_4X4,
+            16,
+        ),
+    ],
+)
+def test_calibration_source_value_marks_malformed_arrays_invalid(raw_text, value_kind, expected_length):
+    value = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/cam0/sensor.yaml",
+        "intrinsics" if value_kind == EuRoCCalibrationValueKind.FLOAT_ARRAY else "T_BS",
+        raw_text,
+        value_kind,
+        expected_length=expected_length,
+    )
+
+    assert value.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert value.raw_text == raw_text
+    assert value.parsed_value is None
+    assert value.reason
+
+
+def test_calibration_source_value_rejects_inconsistent_parsed_representation():
+    with pytest.raises(ValueError, match="inconsistent"):
+        EuRoCCalibrationSourceValue(
+            source_member="mav0/cam0/sensor.yaml",
+            source_key="intrinsics",
+            raw_text="[1, 2, 3, 4]",
+            outcome=EuRoCCalibrationParseOutcome.PARSED,
+            value_kind=EuRoCCalibrationValueKind.FLOAT_ARRAY,
+            parsed_value=(1.0, 2.0, 3.0, 5.0),
+            expected_length=4,
+        )
+
+
+def test_calibration_source_values_mapping_is_immutable():
+    value = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/cam0/sensor.yaml",
+        "intrinsics",
+        "[458.0, 457.0, 367.0, 248.0]",
+        EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        expected_length=4,
+    )
+    source_values = {"intrinsics": value}
+    calibration = EuRoCCameraCalibration(
+        "cam0",
+        np.array([[458.0, 0.0, 367.0], [0.0, 457.0, 248.0], [0.0, 0.0, 1.0]]),
+        None,
+        np.zeros(4),
+        "radial-tangential",
+        752,
+        480,
+        None,
+        None,
+        None,
+        "mav0/cam0/sensor.yaml",
+        "AVAILABLE",
+        source_values=source_values,
+    )
+
+    assert calibration.source_values["intrinsics"] is value
+    source_values.clear()
+    assert "intrinsics" in calibration.source_values
+    with pytest.raises(TypeError):
+        calibration.source_values["resolution"] = value
+
+
 def test_tum_pose_consistency_and_unavailable_values():
     position = np.array([1.0, 2.0, 3.0])
     quaternion = np.array([0.0, 0.0, 0.0, 1.0])
@@ -363,6 +489,39 @@ def test_integrity_diagnostics_and_frame_sample_compatibility():
 
     sample = FrameSample(frame_id=1, image_path=Path("frame.jpg"))
     assert sample.frame_id == 1
+
+
+def test_timestamp_diagnostic_legacy_constructor_compatibility_and_empty_defaults():
+    stream_positional = EuRoCStreamDiagnostics(
+        3, 2, 1, True, 0, 0, (100,), (2,),
+    )
+    stream_keyword = EuRoCStreamDiagnostics(
+        csv_rows=3,
+        valid_rows=2,
+        invalid_rows=1,
+        duplicate_timestamps=(100,),
+        non_monotonic_source_indices=(2,),
+    )
+    integrity_positional = EuRoCIntegrityDiagnostics((100,), (2,), (), (), (), ())
+    integrity_keyword = EuRoCIntegrityDiagnostics(
+        duplicate_timestamps=(100,),
+        non_monotonic_rows=(2,),
+        invalid_rows=(),
+        missing_images=(),
+        unmatched_stereo=(),
+        malformed_values=(),
+    )
+    empty_stream = EuRoCStreamDiagnostics(0, 0, 0)
+    empty_integrity = EuRoCIntegrityDiagnostics((), (), (), (), (), ())
+
+    assert stream_positional.duplicate_timestamps == stream_keyword.duplicate_timestamps == (100,)
+    assert stream_positional.non_monotonic_source_indices == stream_keyword.non_monotonic_source_indices == (2,)
+    assert integrity_positional.duplicate_timestamps == integrity_keyword.duplicate_timestamps == (100,)
+    assert integrity_positional.non_monotonic_rows == integrity_keyword.non_monotonic_rows == (2,)
+    assert empty_stream.duplicate_timestamps == empty_stream.non_monotonic_source_indices == ()
+    assert empty_stream.duplicate_timestamp_records == empty_stream.timestamp_regression_records == ()
+    assert empty_integrity.duplicate_timestamps == empty_integrity.non_monotonic_rows == ()
+    assert empty_integrity.duplicate_timestamp_records == empty_integrity.timestamp_regression_records == ()
 
 
 def test_stereo_sync_contract_preserves_frame_references_and_reasons():
@@ -591,3 +750,171 @@ def test_source_pose_rejects_invalid_quaternions_and_inconsistent_conversion():
             status="VALID",
             body_frame_relationship="IDENTICAL",
         )
+
+
+def _identity(stream_name="cam0", sequence_name="MH_01_easy", dataset_name="euRoC_mav"):
+    dataset = DatasetIdentity(dataset_name)
+    sequence = SequenceIdentity(dataset, sequence_name, sequence_name)
+    stream = StreamIdentity(sequence, stream_name, stream_name)
+    return dataset, sequence, stream
+
+
+def test_generic_identity_is_hashable_and_source_rows_are_unique():
+    _, _, stream = _identity()
+    record1 = RecordIdentity(stream, 1, "100.png")
+    record2 = RecordIdentity(stream, 2, "200.png")
+
+    assert record1 == RecordIdentity(stream, 1, "100.png")
+    assert len({record1, record2}) == 2
+    assert record1.stream.source_stream_name == "cam0"
+
+
+def test_identity_rejects_empty_identifiers_and_invalid_source_rows():
+    with pytest.raises(ValueError):
+        DatasetIdentity("   ")
+    with pytest.raises(ValueError):
+        SequenceIdentity(DatasetIdentity("euRoC_mav"), " ")
+    with pytest.raises(ValueError):
+        StreamIdentity(SequenceIdentity(DatasetIdentity("euRoC_mav"), "MH_01_easy"), "")
+
+    _, _, stream = _identity()
+    for invalid_row in (0, -1, True):
+        with pytest.raises(ValueError, match="1-based"):
+            RecordIdentity(stream, invalid_row)
+
+
+def test_different_dataset_and_sequence_names_do_not_collapse_identity():
+    dataset_a, sequence_a, stream_a = _identity(dataset_name="dataset_a")
+    dataset_b, sequence_b, stream_b = _identity(dataset_name="dataset_b")
+
+    assert dataset_a != dataset_b
+    assert sequence_a != sequence_b
+    assert stream_a != stream_b
+
+    _, other_sequence, _ = _identity(sequence_name="MH_02_easy")
+    assert sequence_a != other_sequence
+
+
+def test_exact_timestamp_preserves_raw_and_integer_value():
+    _, _, stream = _identity()
+    record = RecordIdentity(stream, 1)
+    timestamp = ExactTimestampMetadata(
+        raw_token="  1403636579763555584  ",
+        value=1403636579763555584,
+        unit=TimestampUnit.NANOSECOND,
+        parse_status=TimestampParseStatus.VALID,
+        clock_domain_id="camera-logical-clock",
+        epoch=TimestampEpoch(TimestampEpochStatus.UNKNOWN),
+        synchronization_status=TimestampSynchronizationStatus.UNKNOWN,
+        synchronization_evidence=None,
+        source_record=record,
+    )
+
+    assert timestamp.raw_token == "  1403636579763555584  "
+    assert timestamp.normalized_token == "1403636579763555584"
+    assert timestamp.value == 1403636579763555584
+    assert isinstance(timestamp.value, int)
+
+
+@pytest.mark.parametrize(
+    ("raw_token", "expected_status", "expected_value", "expected_normalized"),
+    [
+        (" 100", "VALID", 100, "100"),
+        ("100 ", "VALID", 100, "100"),
+        (" 100 ", "VALID", 100, "100"),
+        ("", "MISSING", None, None),
+        ("   ", "MISSING", None, None),
+        ("bad", "INVALID_SYNTAX", None, "bad"),
+        ("0", "VALID", 0, "0"),
+    ],
+)
+def test_euroc_timestamp_metadata_preserves_raw_token_consistently(
+    raw_token,
+    expected_status,
+    expected_value,
+    expected_normalized,
+):
+    from drone3d.datasets.euroc_reader import EuRoCZipReader
+
+    _, _, stream = _identity()
+    reader = object.__new__(EuRoCZipReader)
+    timestamp = reader._parse_timestamp(raw_token, 7, stream)
+
+    assert timestamp.raw_token == raw_token
+    assert timestamp.parse_status == expected_status
+    assert timestamp.parsed_ns == expected_value
+    assert timestamp.exact_timestamp.raw_token == raw_token
+    assert timestamp.exact_timestamp.normalized_token == expected_normalized
+    assert timestamp.exact_timestamp.value == timestamp.parsed_ns
+    assert timestamp.exact_timestamp.source_record == timestamp.record_identity
+
+
+def test_missing_timestamp_field_is_distinct_from_empty_token():
+    from drone3d.datasets.euroc_reader import EuRoCZipReader
+
+    _, _, stream = _identity()
+    reader = object.__new__(EuRoCZipReader)
+    missing_field = reader._parse_timestamp(None, 8, stream)
+    empty_field = reader._parse_timestamp("", 9, stream)
+
+    assert missing_field.parse_status == empty_field.parse_status == "MISSING"
+    assert missing_field.raw_token == empty_field.raw_token == ""
+    assert missing_field.exact_timestamp.raw_token is None
+    assert empty_field.exact_timestamp.raw_token == ""
+    assert missing_field.record_identity.source_row == 8
+    assert empty_field.record_identity.source_row == 9
+
+
+def test_timestamp_missing_invalid_negative_and_parse_consistency():
+    _, _, stream = _identity()
+    record = RecordIdentity(stream, 3)
+
+    missing = ExactTimestampMetadata("  ", None, TimestampUnit.NANOSECOND, TimestampParseStatus.MISSING,
+                                      "camera-logical-clock", TimestampEpoch(TimestampEpochStatus.UNKNOWN),
+                                      TimestampSynchronizationStatus.UNKNOWN, None, record)
+    invalid = ExactTimestampMetadata("bad", None, TimestampUnit.NANOSECOND, TimestampParseStatus.INVALID_SYNTAX,
+                                     "camera-logical-clock", TimestampEpoch(TimestampEpochStatus.UNKNOWN),
+                                     TimestampSynchronizationStatus.UNKNOWN, None, record)
+    negative = ExactTimestampMetadata("-20", None, TimestampUnit.NANOSECOND, TimestampParseStatus.INVALID_NEGATIVE,
+                                      "camera-logical-clock", TimestampEpoch(TimestampEpochStatus.UNKNOWN),
+                                      TimestampSynchronizationStatus.UNKNOWN, None, record)
+
+    assert missing.normalized_token is None
+    assert invalid.normalized_token == "bad"
+    assert negative.normalized_token == "-20"
+    with pytest.raises(ValueError, match="VALID timestamps"):
+        ExactTimestampMetadata("100", None, TimestampUnit.NANOSECOND, TimestampParseStatus.VALID,
+                               None, TimestampEpoch(TimestampEpochStatus.UNKNOWN),
+                               TimestampSynchronizationStatus.UNKNOWN, None, record)
+
+
+def test_verified_timestamp_sync_requires_evidence():
+    _, _, stream = _identity()
+    record = RecordIdentity(stream, 1)
+    with pytest.raises(ValueError, match="synchronization_evidence"):
+        ExactTimestampMetadata("100", 100, TimestampUnit.NANOSECOND, TimestampParseStatus.VALID,
+                               None, TimestampEpoch(TimestampEpochStatus.UNKNOWN),
+                               TimestampSynchronizationStatus.VERIFIED, None, record)
+
+
+def test_stream_qualified_duplicate_and_regression_diagnostics():
+    _, _, cam0 = _identity("cam0")
+    _, _, cam1 = _identity("cam1")
+
+    duplicate = DuplicateTimestampDiagnostic(cam0, 100, (1, 3))
+    cam1_duplicate = DuplicateTimestampDiagnostic(cam1, 100, (2, 4))
+    regression = TimestampRegressionDiagnostic(cam0, 1, 100, 2, 90)
+
+    assert duplicate.timestamp_ns == cam1_duplicate.timestamp_ns
+    assert duplicate.stream != cam1_duplicate.stream
+    assert duplicate.source_rows == (1, 3)
+    assert regression.previous_timestamp_ns == 100
+    assert regression.current_timestamp_ns == 90
+
+
+def test_duplicate_diagnostic_order_and_invalid_source_rows():
+    _, _, stream = _identity()
+    with pytest.raises(ValueError, match="deterministically ordered"):
+        DuplicateTimestampDiagnostic(stream, 100, (3, 1))
+    with pytest.raises(ValueError, match="at least two"):
+        DuplicateTimestampDiagnostic(stream, 100, (1,))

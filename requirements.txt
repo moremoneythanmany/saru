@@ -17,5 +17,6 @@ tqdm
 viser>=0.1.0
 
 # Datenverarbeitung & Utilities
+PyYAML==6.0.3
 dataclasses; python_version < "3.7"
 pathlib
