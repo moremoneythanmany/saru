@@ -15,12 +15,16 @@ from drone3d.datasets import (
     CalibrationUnitStatus,
     EuRoCCalibrationLoadError,
     EuRoCCalibrationParseOutcome,
+    EuRoCCalibrationParseSource,
     TimestampEpochStatus,
     TimestampSynchronizationStatus,
     TimestampUnit,
     EuRoCSourcePose,
     EuRoCSourceRow,
     EuRoCZipReader,
+    SourceDocument,
+    SourceDocumentOutcome,
+    YamlParserConfig,
     asl_quaternion_to_saru_wxyz,
 )
 from drone3d.geometry import quaternion_to_rotation_matrix
@@ -279,15 +283,29 @@ def test_reader_calibration_values_retain_camera_and_imu_source_provenance(tmp_p
     }
     assert camera.source_values["intrinsics"].source_member == "mav0/cam0/sensor.yaml"
     assert camera.source_values["intrinsics"].source_key == "intrinsics"
+    assert camera.source_values["intrinsics"].presence == CalibrationPresenceStatus.PRESENT
+    assert camera.source_values["intrinsics"].parse_source == EuRoCCalibrationParseSource.YAML_PARSER
     assert camera.source_values["intrinsics"].raw_text == " [458.654, 457.296, 367.215, 248.375]"
     assert camera.source_values["intrinsics"].outcome == EuRoCCalibrationParseOutcome.PARSED
     assert camera.source_values["intrinsics"].parsed_value == (458.654, 457.296, 367.215, 248.375)
+    intrinsics_location = camera.source_values["intrinsics"].source_location
+    assert intrinsics_location.field_path == ("intrinsics",)
+    model_value = camera.source_values["distortion_model"]
+    assert model_value.source_location.field_path == ("distortion_model",)
+    assert model_value.source_location.source_span == "radial-tangential"
+    assert camera.distortion_model == "radial-tangential"
+    assert camera.distortion_model_defaulted is False
+    assert intrinsics_location.source_span == "[458.654, 457.296, 367.215, 248.375]"
+    assert camera.component_evidence["camera.intrinsics"].source_provenance[0].location == intrinsics_location
     assert camera.source_values["distortion_model"].raw_text == " radial-tangential"
     assert camera.source_values["distortion_model"].parsed_value == "radial-tangential"
     assert camera.source_values["distortion_coefficients"].outcome == EuRoCCalibrationParseOutcome.PARSED
     assert camera.source_values["resolution"].parsed_value == (752, 480)
     assert camera.source_values["T_BS"].source_member == camera.source
     assert len(camera.source_values["T_BS"].parsed_value) == 16
+    transform_value = camera.source_values["T_BS"]
+    assert transform_value.raw_text.startswith("\n  cols: 4\n  rows: 4\n  data: [")
+    assert transform_value.source_location.source_span.startswith("cols: 4\n  rows: 4\n  data: [")
     assert tuple(camera.component_evidence) == (
         "camera.distortion_coefficients",
         "camera.distortion_model",
@@ -302,11 +320,16 @@ def test_reader_calibration_values_retain_camera_and_imu_source_provenance(tmp_p
     assert camera.component_evidence["camera.distortion_model"].unit_status == CalibrationUnitStatus.UNKNOWN
     assert camera.component_evidence["camera.intrinsics"].unit_status == CalibrationUnitStatus.UNKNOWN
     assert camera.component_evidence["camera.extrinsic"].unit_status == CalibrationUnitStatus.UNKNOWN
+    model_evidence = camera.component_evidence["camera.distortion_model"]
+    assert model_evidence.frame_semantics_status == CalibrationFrameSemanticsStatus.UNKNOWN
+    assert model_evidence.frame_claim is None
+    assert model_evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
     camera_extrinsic = camera.component_evidence["camera.extrinsic"]
     assert camera_extrinsic.frame_semantics_status == CalibrationFrameSemanticsStatus.SOURCE_DECLARED
     assert camera_extrinsic.frame_claim.convention == "T_BS"
     assert camera_extrinsic.frame_claim.source_frame is None
     assert camera_extrinsic.frame_claim.destination_frame is None
+
 
     assert imu.source_values["rate_hz"].source_member == "mav0/imu0/sensor.yaml"
     assert imu.source_values["rate_hz"].source_key == "rate_hz"
@@ -333,6 +356,7 @@ def test_reader_calibration_values_retain_camera_and_imu_source_provenance(tmp_p
     assert imu_extrinsic.frame_claim.destination_frame is None
     nominal_frequency = imu.component_evidence["imu.nominal_frequency"]
     assert nominal_frequency.unit_status == CalibrationUnitStatus.SOURCE_DECLARED
+
     assert nominal_frequency.unit == "Hz"
     assert imu_extrinsic.unit_status == CalibrationUnitStatus.UNKNOWN
     assert imu.component_evidence["imu.gyroscope_noise_density"].unit_status == CalibrationUnitStatus.UNKNOWN
@@ -340,6 +364,362 @@ def test_reader_calibration_values_retain_camera_and_imu_source_provenance(tmp_p
         evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
         for evidence in (*camera.component_evidence.values(), *imu.component_evidence.values())
     )
+    assert result.calibration_yaml_results["mav0/cam0/sensor.yaml"].outcome.value == "PARSED"
+    assert result.calibration_yaml_results["mav0/imu0/sensor.yaml"].outcome.value == "PARSED"
+
+
+@pytest.mark.parametrize(
+    ("sequence", "expected"),
+    [
+        ("[1, 2, 367, 248]", (1.0, 2.0, 367.0, 248.0)),
+        ("[1, 2.5, 367, 248]", (1.0, 2.5, 367.0, 248.0)),
+        ("[1.0e+2, 2.5e+2, 367, 248]", (100.0, 250.0, 367.0, 248.0)),
+        ("[0x1, 2, 367, 248]", (1.0, 2.0, 367.0, 248.0)),
+    ],
+)
+def test_reader_uses_yaml_numeric_values_and_retains_raw_provenance(tmp_path, sequence, expected):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "intrinsics: [458.654, 457.296, 367.215, 248.375]",
+        f"intrinsics: {sequence}",
+    ).encode()
+
+    result = EuRoCZipReader(write_zip(tmp_path / "yaml_numeric_values.zip", members)).load_sequence()
+    source_value = result.calibrations["cam0"].source_values["intrinsics"]
+
+    assert source_value.parsed_value == expected
+    assert source_value.raw_text == f" {sequence}"
+    assert source_value.source_location.source_span == sequence
+    assert source_value.source_location.field_path == ("intrinsics",)
+
+
+@pytest.mark.parametrize(
+    ("key_declaration", "tag_directive"),
+    [
+        ("intrinsics", ""),
+        ('"intrinsics"', ""),
+        ("!!str intrinsics", ""),
+        ("!!str 'intrinsics'", ""),
+        ("!<tag:yaml.org,2002:str> intrinsics", ""),
+        ("!s!str intrinsics", "%TAG !s! tag:yaml.org,2002:\n---\n"),
+    ],
+)
+def test_reader_extracts_plain_and_explicitly_tagged_string_root_keys(
+    tmp_path,
+    key_declaration,
+    tag_directive,
+):
+    members = valid_members()
+    original = "intrinsics: [458.654, 457.296, 367.215, 248.375]"
+    sensor_text = CAM0_SENSOR.replace(
+        original,
+        f"{key_declaration}: [458.654, 457.296, 367.215, 248.375]",
+    )
+    members["mav0/cam0/sensor.yaml"] = (tag_directive + sensor_text).encode()
+
+    result = EuRoCZipReader(write_zip(tmp_path / "tagged_root_key.zip", members)).load_sequence()
+    source_value = result.calibrations["cam0"].source_values["intrinsics"]
+
+    assert source_value.outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert source_value.parsed_value == (458.654, 457.296, 367.215, 248.375)
+    assert source_value.raw_text == " [458.654, 457.296, 367.215, 248.375]"
+    assert source_value.source_location.field_path == ("intrinsics",)
+    assert source_value.source_location.source_span == "[458.654, 457.296, 367.215, 248.375]"
+
+
+@pytest.mark.parametrize(
+    ("field", "expected", "raw_fragment"),
+    [
+        (
+            "intrinsics:\n  - 1 # inline\n  # retained comment\n  - 2\n  - 367\n  - 248",
+            (1.0, 2.0, 367.0, 248.0),
+            "\n  - 1 # inline\n  # retained comment\n  - 2\n  - 367\n  - 248\n",
+        ),
+        (
+            "intrinsics: [1, 2,\n  367, 248]",
+            (1.0, 2.0, 367.0, 248.0),
+            " [1, 2,\n  367, 248]",
+        ),
+    ],
+)
+def test_reader_preserves_complete_multiline_sequence_source_fragments(tmp_path, field, expected, raw_fragment):
+    members = valid_members()
+    original = "intrinsics: [458.654, 457.296, 367.215, 248.375]"
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(original, field).encode()
+
+    result = EuRoCZipReader(write_zip(tmp_path / "multiline_intrinsics.zip", members)).load_sequence()
+    source_value = result.calibrations["cam0"].source_values["intrinsics"]
+
+    assert source_value.parsed_value == expected
+    assert source_value.raw_text == raw_fragment
+    source_document = result.calibration_yaml_results["mav0/cam0/sensor.yaml"].document
+    assert source_value.source_location.extract(source_document) == source_value.source_location.source_span
+    assert source_value.source_location.extract(result.calibration_yaml_results["mav0/cam0/sensor.yaml"].document) == source_value.source_location.source_span
+
+
+@pytest.mark.parametrize(
+    ("style", "parsed_value", "supported"),
+    [
+        ("|", "radial-tangential\n", False),
+        (">", "radial-tangential\n", False),
+        ("|-", "radial-tangential", True),
+        (">-", "radial-tangential", True),
+        ("|+", "radial-tangential\n", False),
+        (">+", "radial-tangential\n", False),
+    ],
+)
+def test_reader_preserves_block_scalar_model_fragment(tmp_path, style, parsed_value, supported):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "distortion_model: radial-tangential",
+        f"distortion_model: {style}\n  radial-tangential",
+    ).encode()
+
+    reader = EuRoCZipReader(write_zip(tmp_path / "block_scalar_model.zip", members))
+    if supported:
+        result = reader.load_sequence()
+        model_value = result.calibrations["cam0"].source_values["distortion_model"]
+        assert result.calibrations["cam0"].distortion_model == "radial-tangential"
+        document = result.calibration_yaml_results["mav0/cam0/sensor.yaml"].document
+    else:
+        with pytest.raises(EuRoCCalibrationLoadError) as error:
+            reader.load_sequence()
+        model_value = error.value.source_values["distortion_model"]
+        document = error.value.yaml_result.document
+
+    assert model_value.parsed_value == parsed_value
+    assert model_value.raw_text == f" {style}\n  radial-tangential\n"
+    assert model_value.source_location.source_span == f"{style}\n  radial-tangential\n"
+    assert model_value.source_location.extract(document) == model_value.source_location.source_span
+
+
+@pytest.mark.parametrize(
+    ("field", "expected_reason"),
+    [
+        ('intrinsics: ["1", 2, 367, 248]', "non-numeric"),
+        ("intrinsics: [nan, 2, 367, 248]", "non-numeric"),
+        ("intrinsics: [.nan, 2, 367, 248]", "non-finite"),
+        ("intrinsics: null", "sequence notation"),
+        ("intrinsics: [1, 2, 367]", "Expected 4 values"),
+    ],
+)
+def test_reader_rejects_invalid_yaml_calibration_values_with_location(tmp_path, field, expected_reason):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "intrinsics: [458.654, 457.296, 367.215, 248.375]",
+        field,
+    ).encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "invalid_yaml_value.zip", members)).load_sequence()
+
+    source_value = error.value.source_values["intrinsics"]
+    assert source_value.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert source_value.parse_source == EuRoCCalibrationParseSource.YAML_PARSER
+    assert expected_reason in source_value.reason
+    assert source_value.source_location.field_path == ("intrinsics",)
+    assert source_value.source_location.source_span in field
+    assert error.value.component_evidence["camera.intrinsics"].scientific_status == CalibrationScientificStatus.UNASSESSED
+
+
+@pytest.mark.parametrize("declaration", ["null", '""'])
+def test_explicit_null_or_empty_distortion_model_never_uses_legacy_fallback(tmp_path, declaration):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "distortion_model: radial-tangential",
+        f"distortion_model: {declaration}",
+    ).encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "empty_distortion_model.zip", members)).load_sequence()
+
+    source_value = error.value.source_values["distortion_model"]
+    evidence = error.value.component_evidence["camera.distortion_model"]
+    assert source_value.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert source_value.parsed_value is None
+    assert source_value.source_location.field_path == ("distortion_model",)
+    assert evidence.presence == CalibrationPresenceStatus.PRESENT
+    assert evidence.parse_status == CalibrationParseStatus.INVALID
+    assert evidence.source_provenance[0].location == source_value.source_location
+    assert evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
+
+
+def test_unsupported_explicit_distortion_model_is_rejected_with_source_evidence(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "distortion_model: radial-tangential",
+        "distortion_model: equidistant",
+    ).encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "unsupported_distortion_model.zip", members)).load_sequence()
+
+    source_value = error.value.source_values["distortion_model"]
+    evidence = error.value.component_evidence["camera.distortion_model"]
+    assert source_value.outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert source_value.parsed_value == "equidistant"
+    assert source_value.source_location.source_span == "equidistant"
+    assert evidence.parse_status == CalibrationParseStatus.PARSED
+    assert evidence.structure_status == CalibrationStructureStatus.INVALID
+    assert evidence.source_provenance[0].location == source_value.source_location
+    assert evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
+
+
+@pytest.mark.parametrize(
+    "invalid_yaml",
+    [
+        CAM0_SENSOR + "intrinsics: [1, 2, 3, 4]\n",
+        CAM0_SENSOR + "alias_source: &source value\nalias_copy: *source\n",
+        CAM0_SENSOR + "merge_source: &source {extra: value}\nmerged: {<<: *source}\n",
+        CAM0_SENSOR + "unknown: !custom value\n",
+        CAM0_SENSOR + "1: numeric-key\n",
+        CAM0_SENSOR + "!!int intrinsics: [1, 2, 3, 4]\n",
+        CAM0_SENSOR + "!!str intrinsics: [1, 2, 3, 4]\n",
+        CAM0_SENSOR + "---\nsecond_document: true\n",
+        "intrinsics: [1, 2\n",
+    ],
+)
+def test_reader_rejects_yaml_policy_violations_with_parse_evidence(tmp_path, invalid_yaml):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = invalid_yaml.encode()
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "invalid_sensor_yaml.zip", members)).load_sequence()
+
+    assert error.value.source_values["intrinsics"].outcome == EuRoCCalibrationParseOutcome.NOT_ATTEMPTED
+    assert error.value.source_values["intrinsics"].presence == CalibrationPresenceStatus.UNKNOWN
+    assert error.value.component_evidence["camera.intrinsics"].presence == CalibrationPresenceStatus.UNKNOWN
+    assert error.value.component_evidence["camera.intrinsics"].parse_status == CalibrationParseStatus.NOT_ATTEMPTED
+    assert error.value.yaml_result.outcome.value == "INVALID"
+    assert error.value.yaml_result.document.original_bytes == invalid_yaml.encode()
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.source_values.values())
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.component_evidence.values())
+    assert error.value.component_evidence["camera.extrinsic"].frame_semantics_status == CalibrationFrameSemanticsStatus.UNKNOWN
+    assert error.value.component_evidence["camera.extrinsic"].frame_claim is None
+
+
+def test_reader_applies_yaml_document_limit_before_retaining_calibration_source(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = b"sensor_type: camera\n" + b"#" + b"x" * 256
+    archive = write_zip(tmp_path / "oversized_sensor_yaml.zip", members)
+
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(
+            archive,
+            yaml_config=YamlParserConfig(max_document_bytes=32),
+        ).load_sequence()
+
+    document = error.value.yaml_result.document
+    assert document.outcome.value == "TOO_LARGE"
+    assert document.original_bytes is None
+    assert document.bytes_observed > 32
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.source_values.values())
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.component_evidence.values())
+
+
+def test_missing_camera_sensor_member_has_unknown_field_presence(tmp_path):
+    members = valid_members()
+    members.pop("mav0/cam0/sensor.yaml")
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "missing_camera_sensor.yaml.zip", members)).load_sequence()
+
+    assert error.value.yaml_result.document.outcome == SourceDocumentOutcome.MISSING
+    assert error.value.yaml_result.outcome.value == "NOT_ATTEMPTED"
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.source_values.values())
+    assert all(value.outcome == EuRoCCalibrationParseOutcome.NOT_ATTEMPTED for value in error.value.source_values.values())
+
+
+def test_invalid_utf8_camera_document_has_unknown_field_presence(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = b"intrinsics: \xff"
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "invalid_utf8_camera_sensor.zip", members)).load_sequence()
+
+    assert error.value.yaml_result.document.outcome == SourceDocumentOutcome.MALFORMED
+    assert error.value.yaml_result.outcome.value == "NOT_ATTEMPTED"
+    assert error.value.yaml_result.document.original_bytes == b"intrinsics: \xff"
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.source_values.values())
+
+
+@pytest.mark.parametrize(
+    ("raw_document", "document_outcome"),
+    [(b"", SourceDocumentOutcome.EMPTY), (b"# comment only\n", SourceDocumentOutcome.LOADED)],
+)
+def test_empty_and_comment_only_imu_documents_remain_distinguishable(tmp_path, raw_document, document_outcome):
+    members = valid_members()
+    members["mav0/imu0/sensor.yaml"] = raw_document
+
+    result = EuRoCZipReader(write_zip(tmp_path / "empty_imu_sensor.zip", members)).load_sequence()
+    yaml_result = result.calibration_yaml_results["mav0/imu0/sensor.yaml"]
+
+    assert result.imu_calibration is None
+    assert yaml_result.document.outcome == document_outcome
+    assert yaml_result.outcome.value == "EMPTY"
+
+
+def test_reader_retains_synthetic_zip_read_failure_as_unknown_presence(tmp_path, monkeypatch):
+    members = valid_members()
+    archive_path = write_zip(tmp_path / "zip_read_failure.zip", members)
+    reader_module = import_module("drone3d.datasets.euroc_reader")
+
+    def failed_member_read(_archive, member_path, *, config):
+        return SourceDocument(
+            document_id=member_path,
+            source_identifier=member_path,
+            member_path=member_path,
+            original_bytes=None,
+            decoded_text=None,
+            outcome=SourceDocumentOutcome.MALFORMED,
+            bytes_observed=0,
+            reason="Could not read ZIP member: synthetic decompression failure.",
+        )
+
+    monkeypatch.setattr(reader_module, "read_zip_member_document", failed_member_read)
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(archive_path).load_sequence()
+
+    assert error.value.yaml_result.document.outcome == SourceDocumentOutcome.MALFORMED
+    assert "synthetic decompression failure" in error.value.yaml_result.document.reason
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.source_values.values())
+
+
+def test_invalid_imu_document_has_unknown_presence_and_no_source_claims(tmp_path):
+    members = valid_members()
+    members["mav0/imu0/sensor.yaml"] = b"rate_hz: [\n"
+
+    with pytest.raises(EuRoCCalibrationLoadError) as error:
+        EuRoCZipReader(write_zip(tmp_path / "invalid_imu_sensor.yaml.zip", members)).load_sequence()
+
+    assert error.value.yaml_result.outcome.value == "INVALID"
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.source_values.values())
+    assert all(value.presence == CalibrationPresenceStatus.UNKNOWN for value in error.value.component_evidence.values())
+    assert error.value.component_evidence["imu.nominal_frequency"].unit_status == CalibrationUnitStatus.UNKNOWN
+    extrinsic = error.value.component_evidence["imu.extrinsic"]
+    assert extrinsic.frame_semantics_status == CalibrationFrameSemanticsStatus.UNKNOWN
+    assert extrinsic.frame_claim is None
+    assert all(
+        evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
+        for evidence in error.value.component_evidence.values()
+    )
+
+
+def test_nested_same_name_key_does_not_shadow_root_calibration_field(tmp_path):
+    members = valid_members()
+    members["mav0/cam0/sensor.yaml"] = CAM0_SENSOR.replace(
+        "intrinsics: [458.654, 457.296, 367.215, 248.375]\n",
+        "metadata:\n  intrinsics: [not, a, calibration]\n"
+        "intrinsics: [458.654, 457.296, 367.215, 248.375]\n",
+    ).encode()
+
+    result = EuRoCZipReader(write_zip(tmp_path / "nested_key.zip", members)).load_sequence()
+    intrinsics = result.calibrations["cam0"].source_values["intrinsics"]
+
+    assert intrinsics.outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert intrinsics.parsed_value == (458.654, 457.296, 367.215, 248.375)
+    assert intrinsics.raw_text == " [458.654, 457.296, 367.215, 248.375]"
 
 
 def test_missing_camera_source_key_is_retained_on_load_error(tmp_path):
@@ -357,6 +737,7 @@ def test_missing_camera_source_key_is_retained_on_load_error(tmp_path):
     assert evidence.source_member == "mav0/cam0/sensor.yaml"
     assert evidence.source_key == "intrinsics"
     assert evidence.outcome == EuRoCCalibrationParseOutcome.MISSING
+    assert evidence.presence == CalibrationPresenceStatus.MISSING
     assert evidence.raw_text is None and evidence.parsed_value is None
 
 
@@ -372,9 +753,12 @@ def test_missing_distortion_model_is_distinct_from_legacy_model_value(tmp_path):
     assert camera.distortion_model == "radial-tangential"
     assert camera.source_values["distortion_model"].outcome == EuRoCCalibrationParseOutcome.MISSING
     assert camera.source_values["distortion_model"].parsed_value is None
+    assert camera.distortion_model_defaulted is True
     model_evidence = camera.component_evidence["camera.distortion_model"]
     assert model_evidence.presence == CalibrationPresenceStatus.MISSING
     assert model_evidence.parse_status == CalibrationParseStatus.NOT_ATTEMPTED
+    assert model_evidence.source_provenance[0].location is None
+    assert model_evidence.scientific_status == CalibrationScientificStatus.UNASSESSED
 
 
 def test_missing_camera_extrinsic_maps_to_component_missing(tmp_path):
@@ -417,7 +801,7 @@ def test_inline_malformed_camera_transform_is_present_and_invalid(tmp_path):
     ("replacement", "expected_reason"),
     [
         ("         0.0, 0.0, 0.0, bad]", "non-numeric"),
-        ("         0.0, 0.0, 0.0, inf]", "non-finite"),
+        ("         0.0, 0.0, 0.0, .inf]", "non-finite"),
     ],
 )
 def test_invalid_camera_transform_source_is_retained_on_load_error(tmp_path, replacement, expected_reason):
@@ -477,9 +861,10 @@ def test_parsed_but_structurally_invalid_imu_extrinsic_has_invalid_structure_evi
 @pytest.mark.parametrize(
     ("replacement", "expected_reason"),
     [
-        ("intrinsics: [bad, 457.296, 367.215, 248.375]", "could not convert"),
+        ("intrinsics: [bad, 457.296, 367.215, 248.375]", "non-numeric"),
+        ("intrinsics: [nan, 457.296, 367.215, 248.375]", "non-numeric"),
+        ("intrinsics: [.nan, 457.296, 367.215, 248.375]", "non-finite"),
         ("intrinsics: [458.654, 457.296, 367.215]", "Expected 4 values"),
-        ("intrinsics: [nan, 457.296, 367.215, 248.375]", "non-finite"),
     ],
 )
 def test_invalid_camera_source_values_are_attached_to_load_error(tmp_path, replacement, expected_reason):
@@ -535,20 +920,23 @@ def test_absent_imu_sensor_yaml_keeps_none_reader_behavior(tmp_path):
     result = EuRoCZipReader(write_zip(tmp_path / "missing_imu_sensor_yaml.zip", members)).load_sequence()
 
     assert result.imu_calibration is None
+    yaml_result = result.calibration_yaml_results["mav0/imu0/sensor.yaml"]
+    assert yaml_result.document.outcome == SourceDocumentOutcome.MISSING
+    assert yaml_result.outcome.value == "NOT_ATTEMPTED"
 
 
 def test_invalid_imu_noise_and_matrix_fields_retain_source_provenance(tmp_path):
     members = valid_members()
     members["mav0/imu0/sensor.yaml"] = IMU_SENSOR.replace(
         "gyroscope_noise_density: 1.6968e-04",
-        "gyroscope_noise_density: nan",
+        "gyroscope_noise_density: .nan",
     ).encode()
     with pytest.raises(EuRoCCalibrationLoadError) as error:
         EuRoCZipReader(write_zip(tmp_path / "invalid_imu_noise.zip", members)).load_sequence()
 
     noise = error.value.source_values["gyroscope_noise_density"]
     assert noise.outcome == EuRoCCalibrationParseOutcome.INVALID
-    assert noise.raw_text == " nan"
+    assert noise.raw_text == " .nan"
     assert noise.parsed_value is None
 
     members = valid_members()

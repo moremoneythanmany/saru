@@ -112,6 +112,7 @@ class RecordIdentity:
 class CalibrationPresenceStatus(str, Enum):
     MISSING = "MISSING"
     PRESENT = "PRESENT"
+    UNKNOWN = "UNKNOWN"
 
 
 class CalibrationParseStatus(str, Enum):
@@ -431,11 +432,13 @@ class CalibrationComponentEvidence:
         if self.structure_reason is not None:
             object.__setattr__(self, "structure_reason", _required_identifier(self.structure_reason, "structure_reason"))
 
-        if self.presence == CalibrationPresenceStatus.MISSING:
+        if self.presence in {CalibrationPresenceStatus.MISSING, CalibrationPresenceStatus.UNKNOWN}:
             if self.parse_status != CalibrationParseStatus.NOT_ATTEMPTED:
-                raise ValueError("MISSING components must have parse_status NOT_ATTEMPTED.")
-            if self.structure_status == CalibrationStructureStatus.VALID:
-                raise ValueError("MISSING components cannot have valid structure.")
+                raise ValueError("MISSING or UNKNOWN components must have parse_status NOT_ATTEMPTED.")
+            if self.structure_status != CalibrationStructureStatus.NOT_ASSESSED:
+                raise ValueError("MISSING or UNKNOWN components must have structure_status NOT_ASSESSED.")
+            if self.parse_reason is not None:
+                raise ValueError("MISSING or UNKNOWN components must not have a parse_reason.")
         if self.parse_status in {CalibrationParseStatus.PARSED, CalibrationParseStatus.INVALID}:
             if self.presence != CalibrationPresenceStatus.PRESENT:
                 raise ValueError("PARSED or INVALID components must be PRESENT.")
@@ -462,6 +465,8 @@ class CalibrationComponentEvidence:
                 raise ValueError("UNKNOWN unit status must not claim a unit.")
         elif self.unit is None:
             raise ValueError("Declared or verified unit status requires a unit identifier.")
+        if self.presence != CalibrationPresenceStatus.PRESENT and self.unit_status == CalibrationUnitStatus.SOURCE_DECLARED:
+            raise ValueError("SOURCE_DECLARED units require PRESENT source fields.")
         if self.unit_status == CalibrationUnitStatus.SOURCE_DECLARED and not source_provenance:
             raise ValueError("SOURCE_DECLARED units require source provenance.")
         if self.unit_status == CalibrationUnitStatus.INDEPENDENTLY_VERIFIED and not any(
@@ -474,6 +479,11 @@ class CalibrationComponentEvidence:
                 raise ValueError("UNKNOWN frame semantics must not include a frame claim.")
         elif self.frame_claim is None:
             raise ValueError("Declared or verified frame semantics require a frame claim.")
+        if (
+            self.presence != CalibrationPresenceStatus.PRESENT
+            and self.frame_semantics_status == CalibrationFrameSemanticsStatus.SOURCE_DECLARED
+        ):
+            raise ValueError("SOURCE_DECLARED frame semantics require PRESENT source fields.")
         if self.frame_semantics_status == CalibrationFrameSemanticsStatus.SOURCE_DECLARED and not source_provenance:
             raise ValueError("SOURCE_DECLARED frame semantics require source provenance.")
         if self.frame_semantics_status == CalibrationFrameSemanticsStatus.INDEPENDENTLY_VERIFIED and not any(

@@ -14,11 +14,13 @@ import numpy as np
 from ..geometry.transforms import validate_homogeneous_transform
 from .contracts import (
     CalibrationComponentEvidence,
+    CalibrationPresenceStatus,
     DatasetIdentity,
     DuplicateTimestampDiagnostic,
     ExactTimestampMetadata,
     RecordIdentity,
     SequenceIdentity,
+    SourceDocumentOutcome,
     StreamIdentity,
     TimestampEpoch,
     TimestampEpochStatus,
@@ -26,12 +28,14 @@ from .contracts import (
     TimestampSynchronizationStatus,
     TimestampUnit,
     TimestampRegressionDiagnostic,
+    YamlParseOutcome,
 )
 from .euroc_types import (
     asl_quaternion_to_saru_wxyz,
     EuRoCCameraCalibration,
     EuRoCCameraFrame,
     EuRoCCalibrationParseOutcome,
+    EuRoCCalibrationParseSource,
     EuRoCCalibrationSourceValue,
     EuRoCCalibrationValueKind,
     EuRoCIMUCalibration,
@@ -50,9 +54,12 @@ from .euroc_types import (
     EuRoCStereoSync,
     EuRoCStereoSyncResult,
     EuRoCTimestampMetadata,
+    SUPPORTED_CAMERA_DISTORTION_MODELS,
+    _normalize_yaml_calibration_value,
     _camera_component_evidence,
     _imu_component_evidence,
 )
+from .yaml_source import YamlParseResult, YamlParserConfig, parse_yaml_document, read_zip_member_document
 
 
 class EuRoCCalibrationLoadError(ValueError):
@@ -65,11 +72,40 @@ class EuRoCCalibrationLoadError(ValueError):
         source_member: str,
         source_values: Mapping[str, EuRoCCalibrationSourceValue],
         component_evidence: Optional[Mapping[str, CalibrationComponentEvidence]] = None,
+        yaml_result: Optional[YamlParseResult] = None,
     ) -> None:
         super().__init__(message)
         self.source_member = source_member
         self.source_values = MappingProxyType(dict(source_values))
         self.component_evidence = MappingProxyType(dict(component_evidence or {}))
+        self.yaml_result = yaml_result
+
+
+@dataclass(frozen=True)
+class _EuRoCSensorYamlRead:
+    source_values: dict[str, EuRoCCalibrationSourceValue]
+    yaml_result: YamlParseResult
+
+
+def _raw_calibration_field_text(
+    text: str,
+    key: str,
+    root_indent: str,
+    location: SourceLocation,
+) -> Optional[str]:
+    tag_prefix = r"(?:(?:!![^\s]+|![^\s]+)\s+)?"
+    key_pattern = rf"{tag_prefix}(?:{re.escape(key)}|['\"]{re.escape(key)}['\"]):"
+    match = re.search(rf"(?m)^{re.escape(root_indent)}{key_pattern}", text)
+    if match is None or location.end_offset < match.end():
+        return None
+    raw_text = text[match.end():location.end_offset]
+    if raw_text or location.start_offset != location.end_offset:
+        return raw_text
+    line_end = text.find("\n", location.start_offset)
+    if line_end < 0:
+        line_end = len(text)
+    same_line_value = text[match.end():line_end].split("#", 1)[0]
+    return same_line_value if not same_line_value.strip() else raw_text
 
 
 @dataclass(frozen=True)
@@ -170,13 +206,22 @@ class EuRoCReaderResult:
     ground_truth_diagnostics: EuRoCStreamDiagnostics
     integrity: EuRoCIntegrityDiagnostics
     stereo_sync: EuRoCStereoSyncResult = EuRoCStereoSyncResult()
+    calibration_yaml_results: Mapping[str, YamlParseResult] = field(default_factory=dict)
 
 
 class EuRoCZipReader:
     """Read EuRoC ZIP metadata and individual image members without extraction."""
 
-    def __init__(self, archive_path: Path | str) -> None:
+    def __init__(
+        self,
+        archive_path: Path | str,
+        *,
+        yaml_config: YamlParserConfig = YamlParserConfig(),
+    ) -> None:
         self.archive_path = Path(archive_path)
+        if not isinstance(yaml_config, YamlParserConfig):
+            raise ValueError("yaml_config must be a YamlParserConfig.")
+        self.yaml_config = yaml_config
         if not self.archive_path.is_file():
             raise FileNotFoundError(f"EuRoC ZIP archive not found: {self.archive_path}")
         if self.archive_path.suffix.lower() != ".zip":
@@ -207,7 +252,7 @@ class EuRoCZipReader:
             sequence_identity=sequence_identity,
         )
 
-        calibrations = self._load_calibrations()
+        calibrations, calibration_yaml_results = self._load_calibrations()
         camera_frames: dict[str, tuple[EuRoCCameraFrame, ...]] = {}
         camera_diagnostics: dict[str, EuRoCStreamDiagnostics] = {}
 
@@ -227,7 +272,8 @@ class EuRoCZipReader:
 
         imu_samples, imu_diagnostics = self._load_imu_stream(sequence_identity)
         ground_truth, gt_diagnostics = self._load_ground_truth(sequence_identity)
-        imu_calibration = self._load_imu_calibration(calibrations)
+        imu_calibration, imu_yaml_result = self._load_imu_calibration(calibrations)
+        calibration_yaml_results["mav0/imu0/sensor.yaml"] = imu_yaml_result
 
         stream_diagnostics = tuple(camera_diagnostics.items()) + (
             ("imu0", imu_diagnostics),
@@ -346,6 +392,7 @@ class EuRoCZipReader:
             ground_truth_diagnostics=gt_diagnostics,
             stereo_sync=stereo_sync,
             integrity=integrity,
+            calibration_yaml_results=MappingProxyType(calibration_yaml_results),
         )
 
     @staticmethod
@@ -507,11 +554,62 @@ class EuRoCZipReader:
             exact_timestamp,
         )
 
-    def _load_calibrations(self) -> dict[str, EuRoCCameraCalibration]:
+    def _load_calibrations(
+        self,
+    ) -> tuple[dict[str, EuRoCCameraCalibration], dict[str, YamlParseResult]]:
         result: dict[str, EuRoCCameraCalibration] = {}
+        yaml_results: dict[str, YamlParseResult] = {}
         for camera_name in ("cam0", "cam1"):
             source_member = f"mav0/{camera_name}/sensor.yaml"
-            source_values = self._read_sensor_yaml(source_member)
+            sensor_yaml = self._read_sensor_yaml(source_member)
+            source_values = sensor_yaml.source_values
+            yaml_result = sensor_yaml.yaml_result
+            yaml_results[source_member] = yaml_result
+            if (
+                yaml_result.document.outcome
+                in {SourceDocumentOutcome.MISSING, SourceDocumentOutcome.MALFORMED, SourceDocumentOutcome.TOO_LARGE}
+                or yaml_result.outcome == YamlParseOutcome.INVALID
+            ):
+                reason = yaml_result.reason or yaml_result.document.reason or "Source YAML could not be parsed."
+                raise EuRoCCalibrationLoadError(
+                    f"EuRoC {camera_name} sensor document is unavailable: {reason}",
+                    source_member=source_member,
+                    source_values=source_values,
+                    component_evidence=_camera_component_evidence(source_values),
+                    yaml_result=yaml_result,
+                )
+            distortion_model_source = source_values["distortion_model"]
+            if distortion_model_source.outcome == EuRoCCalibrationParseOutcome.INVALID:
+                raise EuRoCCalibrationLoadError(
+                    f"EuRoC {camera_name} distortion model is invalid: {distortion_model_source.reason}",
+                    source_member=source_member,
+                    source_values=source_values,
+                    component_evidence=_camera_component_evidence(source_values),
+                    yaml_result=yaml_result,
+                )
+            if (
+                distortion_model_source.outcome == EuRoCCalibrationParseOutcome.PARSED
+                and distortion_model_source.parsed_value not in SUPPORTED_CAMERA_DISTORTION_MODELS
+            ):
+                reason = f"Unsupported camera distortion model {distortion_model_source.parsed_value!r}."
+                raise EuRoCCalibrationLoadError(
+                    f"EuRoC {camera_name} calibration is invalid: {reason}",
+                    source_member=source_member,
+                    source_values=source_values,
+                    component_evidence=_camera_component_evidence(
+                        source_values,
+                        structural_failure=("camera.distortion_model", reason),
+                    ),
+                    yaml_result=yaml_result,
+                )
+            distortion_model_defaulted = (
+                distortion_model_source.outcome == EuRoCCalibrationParseOutcome.MISSING
+            )
+            distortion_model = (
+                "radial-tangential"
+                if distortion_model_defaulted
+                else str(distortion_model_source.parsed_value)
+            )
             intrinsics = source_values["intrinsics"].parsed_value
             distortion = source_values["distortion_coefficients"].parsed_value
             resolution = source_values["resolution"].parsed_value
@@ -554,6 +652,7 @@ class EuRoCZipReader:
                     source_member=source_member,
                     source_values=source_values,
                     component_evidence=_camera_component_evidence(source_values),
+                    yaml_result=yaml_result,
                 )
 
             if status != "AVAILABLE" or intrinsics_array is None or distortion_array is None or width is None or height is None:
@@ -562,6 +661,7 @@ class EuRoCZipReader:
                     source_member=source_member,
                     source_values=source_values,
                     component_evidence=_camera_component_evidence(source_values),
+                    yaml_result=yaml_result,
                 )
             else:
                 try:
@@ -570,7 +670,7 @@ class EuRoCZipReader:
                         original_intrinsics=intrinsics_array,
                         effective_intrinsics=None,
                         distortion_coefficients=distortion_array,
-                        distortion_model="radial-tangential",
+                        distortion_model=distortion_model,
                         original_width=width,
                         original_height=height,
                         effective_width=None,
@@ -580,6 +680,7 @@ class EuRoCZipReader:
                         status="AVAILABLE",
                         reason=None,
                         source_values=source_values,
+                        distortion_model_defaulted=distortion_model_defaulted,
                     )
                 except ValueError as exc:
                     message = str(exc)
@@ -607,16 +708,15 @@ class EuRoCZipReader:
                             source_values,
                             structural_failure=structural_failure,
                         ),
+                        yaml_result=yaml_result,
                     ) from exc
-        return result
+        return result, yaml_results
 
-    def _read_sensor_yaml(self, member: str) -> dict[str, EuRoCCalibrationSourceValue]:
-        """Extract supported YAML fields only; this is not a general YAML parser."""
+    def _read_sensor_yaml(self, member: str) -> _EuRoCSensorYamlRead:
+        """Load supported EuRoC fields through the bounded, policy-checked YAML parser."""
         with zipfile.ZipFile(self.archive_path, "r") as archive:
-            try:
-                text = archive.read(member).decode("utf-8")
-            except KeyError:
-                text = None
+            document = read_zip_member_document(archive, member, config=self.yaml_config)
+        yaml_result = parse_yaml_document(document, config=self.yaml_config)
 
         camera_specifications = {
             "intrinsics": (EuRoCCalibrationValueKind.FLOAT_ARRAY, 4),
@@ -634,40 +734,111 @@ class EuRoCZipReader:
             "accelerometer_random_walk": (EuRoCCalibrationValueKind.FLOAT, None),
         }
         specifications = imu_specifications if "mav0/imu0/" in member else camera_specifications
+
+        if (
+            document.outcome
+            in {SourceDocumentOutcome.MISSING, SourceDocumentOutcome.MALFORMED, SourceDocumentOutcome.TOO_LARGE}
+            or yaml_result.outcome == YamlParseOutcome.INVALID
+        ):
+            reason = yaml_result.reason or document.reason or "Source YAML could not be parsed."
+            source_values = {
+                key: EuRoCCalibrationSourceValue(
+                    source_member=member,
+                    source_key=key,
+                    raw_text=None,
+                    outcome=EuRoCCalibrationParseOutcome.NOT_ATTEMPTED,
+                    value_kind=value_kind,
+                    reason=reason,
+                    expected_length=expected_length,
+                    presence=CalibrationPresenceStatus.UNKNOWN,
+                )
+                for key, (value_kind, expected_length) in specifications.items()
+            }
+            return _EuRoCSensorYamlRead(source_values, yaml_result)
+
+        text = document.decoded_text or ""
+        parsed_document = yaml_result.value if yaml_result.outcome == YamlParseOutcome.PARSED else {}
+        root_location = yaml_result.location_for(())
+        source_lines = text.splitlines(keepends=True)
+        root_line = (
+            source_lines[root_location.start_line - 1]
+            if root_location is not None and root_location.start_line <= len(source_lines)
+            else ""
+        )
+        root_indent = root_line[:len(root_line) - len(root_line.lstrip(" \t"))]
         source_values: dict[str, EuRoCCalibrationSourceValue] = {}
         for key, (value_kind, expected_length) in specifications.items():
-            if text is None:
-                raw_text = None
-            elif key == "T_BS":
-                match = re.search(
-                    r"(?ms)^[ \t]*T_BS:[ \t]*\r?\n(?P<value>.*?)(?=^[A-Za-z_][A-Za-z0-9_]*:|\Z)",
-                    text,
+            if key not in parsed_document:
+                source_values[key] = EuRoCCalibrationSourceValue.from_raw_text(
+                    member,
+                    key,
+                    None,
+                    value_kind,
+                    expected_length,
                 )
-                if match is not None:
-                    raw_text = match.group("value")
-                else:
-                    inline_match = re.search(r"(?m)^[ \t]*T_BS:(?P<value>[^\r\n]*)", text)
-                    raw_text = inline_match.group("value") if inline_match is not None else None
-            else:
-                match = re.search(
-                    rf"(?m)^[ \t]*{re.escape(key)}:(?P<value>[^\r\n]*)",
-                    text,
-                )
-                raw_text = match.group("value") if match else None
-            source_values[key] = EuRoCCalibrationSourceValue.from_raw_text(
-                member,
-                key,
-                raw_text,
-                value_kind,
-                expected_length,
-            )
-        return source_values
+                continue
 
-    def _load_imu_calibration(self, calibrations: dict[str, EuRoCCameraCalibration]) -> Optional[EuRoCIMUCalibration]:
+            location = yaml_result.location_for((key,))
+            if location is None:
+                raise ValueError(f"Parsed YAML field {key!r} has no source location.")
+            field_raw_text = _raw_calibration_field_text(text, key, root_indent, location)
+            if field_raw_text is None:
+                raise ValueError(f"Could not extract raw source text for parsed YAML field {key!r}.")
+            try:
+                normalized = _normalize_yaml_calibration_value(
+                    parsed_document[key],
+                    value_kind,
+                    expected_length,
+                )
+            except (TypeError, ValueError, OverflowError) as exc:
+                source_value = EuRoCCalibrationSourceValue(
+                    source_member=member,
+                    source_key=key,
+                    raw_text=field_raw_text,
+                    outcome=EuRoCCalibrationParseOutcome.INVALID,
+                    value_kind=value_kind,
+                    reason=str(exc) or "Source value could not be parsed.",
+                    expected_length=expected_length,
+                    source_location=location,
+                    parse_source=EuRoCCalibrationParseSource.YAML_PARSER,
+                )
+            else:
+                source_value = EuRoCCalibrationSourceValue.from_parsed_value(
+                    member,
+                    key,
+                    field_raw_text,
+                    value_kind,
+                    normalized,
+                    expected_length,
+                    source_location=location,
+                )
+            source_values[key] = source_value
+        return _EuRoCSensorYamlRead(source_values, yaml_result)
+
+    def _load_imu_calibration(
+        self,
+        calibrations: dict[str, EuRoCCameraCalibration],
+    ) -> tuple[Optional[EuRoCIMUCalibration], YamlParseResult]:
         source_member = "mav0/imu0/sensor.yaml"
-        source_values = self._read_sensor_yaml(source_member)
+        sensor_yaml = self._read_sensor_yaml(source_member)
+        source_values = sensor_yaml.source_values
+        yaml_result = sensor_yaml.yaml_result
+        if yaml_result.document.outcome == SourceDocumentOutcome.MISSING:
+            return None, yaml_result
+        if (
+            yaml_result.document.outcome in {SourceDocumentOutcome.MALFORMED, SourceDocumentOutcome.TOO_LARGE}
+            or yaml_result.outcome == YamlParseOutcome.INVALID
+        ):
+            reason = yaml_result.reason or yaml_result.document.reason or "Source YAML could not be parsed."
+            raise EuRoCCalibrationLoadError(
+                f"EuRoC IMU sensor document is unavailable: {reason}",
+                source_member=source_member,
+                source_values=source_values,
+                component_evidence=_imu_component_evidence(source_values),
+                yaml_result=yaml_result,
+            )
         if all(value.outcome == EuRoCCalibrationParseOutcome.MISSING for value in source_values.values()):
-            return None
+            return None, yaml_result
         matrix_values = source_values["T_BS"].parsed_value
         extrinsic_array = None
         if matrix_values is not None:
@@ -681,6 +852,7 @@ class EuRoCZipReader:
                 source_member=source_member,
                 source_values=source_values,
                 component_evidence=_imu_component_evidence(source_values),
+                yaml_result=yaml_result,
             )
         extrinsic_status = "AVAILABLE" if extrinsic_array is not None else "UNAVAILABLE"
         for key in (
@@ -697,6 +869,7 @@ class EuRoCZipReader:
                     source_member=source_member,
                     source_values=source_values,
                     component_evidence=_imu_component_evidence(source_values),
+                    yaml_result=yaml_result,
                 )
 
         gyro = {
@@ -729,10 +902,11 @@ class EuRoCZipReader:
                     source_values,
                     structural_failure=("imu.extrinsic", message),
                 ),
+                yaml_result=yaml_result,
             ) from exc
 
         try:
-            return EuRoCIMUCalibration(
+            imu_calibration = EuRoCIMUCalibration(
                 extrinsic_body_from_imu=extrinsic,
                 nominal_frequency_hz=float(
                     source_values["rate_hz"].parsed_value
@@ -745,6 +919,7 @@ class EuRoCZipReader:
                 status="AVAILABLE" if extrinsic_status == "AVAILABLE" else "UNAVAILABLE",
                 source_values=source_values,
             )
+            return imu_calibration, yaml_result
         except ValueError as exc:
             message = str(exc)
             normalized_message = message.lower()
@@ -777,6 +952,7 @@ class EuRoCZipReader:
                     source_values,
                     structural_failure=structural_failure,
                 ),
+                yaml_result=yaml_result,
             ) from exc
 
     def _load_camera_stream(

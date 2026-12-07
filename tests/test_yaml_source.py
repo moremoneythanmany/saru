@@ -1,4 +1,5 @@
 from io import BytesIO
+import zlib
 from zipfile import ZipFile
 
 import pytest
@@ -41,6 +42,10 @@ def test_source_document_retains_exact_bytes_and_utf8_text():
     assert result.document.original_bytes == raw
     assert result.document.decoded_text.encode("utf-8") == raw
     assert result.value["value"] == "μ"
+    location = result.location_for(("value",))
+    assert location.source_span == '"μ"'
+    assert location.start_offset == result.document.decoded_text.index('"μ"')
+    assert location.extract(result.document) == '"μ"'
 
 
 def test_missing_zip_member_is_distinct_from_empty_member():
@@ -128,6 +133,14 @@ def test_explicit_and_implicit_string_key_spellings_are_equal_for_duplicates():
         assert result.outcome == YamlParseOutcome.INVALID
         assert "Duplicate mapping key" in result.reason
         assert result.error_location is not None
+
+
+def test_duplicate_keys_are_rejected_inside_mappings_nested_in_sequences():
+    result = parse_bytes(b"items:\n  - child: 1\n    child: 2\n")
+
+    assert result.outcome == YamlParseOutcome.INVALID
+    assert "Duplicate mapping key 'child'" in result.reason
+    assert result.error_location.field_path == ("items", 0, "child")
 
 
 def test_non_string_and_complex_mapping_keys_are_rejected():
@@ -224,6 +237,71 @@ def test_zip_member_size_is_bounded_before_full_decompression():
     assert document.outcome == SourceDocumentOutcome.TOO_LARGE
     assert document.original_bytes is None
     assert document.bytes_observed > config.max_document_bytes
+
+
+def test_zip_member_read_uses_only_limit_plus_one_when_header_understates_size():
+    config = YamlParserConfig(max_document_bytes=32)
+
+    class MemberInfo:
+        file_size = 1
+
+    class CountingStream:
+        requested = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, size):
+            self.requested = size
+            return b"x" * size
+
+    class Archive:
+        def __init__(self):
+            self.stream = CountingStream()
+
+        def getinfo(self, _member):
+            return MemberInfo()
+
+        def open(self, _info, _mode):
+            return self.stream
+
+    archive = Archive()
+    document = read_zip_member_document(archive, "understated.yaml", config=config)
+
+    assert archive.stream.requested == config.max_document_bytes + 1
+    assert document.outcome == SourceDocumentOutcome.TOO_LARGE
+    assert document.bytes_observed == config.max_document_bytes + 1
+
+
+def test_zip_decompression_error_is_reported_as_malformed_document():
+    class MemberInfo:
+        file_size = 8
+
+    class BrokenStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self, _size):
+            raise zlib.error("corrupt deflate stream")
+
+    class Archive:
+        def getinfo(self, _member):
+            return MemberInfo()
+
+        def open(self, _info, _mode):
+            return BrokenStream()
+
+    document = read_zip_member_document(Archive(), "corrupt.yaml")
+
+    assert document.outcome == SourceDocumentOutcome.MALFORMED
+    assert "Could not read ZIP member" in document.reason
+    assert "corrupt deflate stream" in document.reason
 
 
 def test_source_document_size_limit_applies_to_in_memory_bytes():

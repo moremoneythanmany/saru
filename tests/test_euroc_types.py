@@ -1,3 +1,7 @@
+import json
+import copy
+import json
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +10,7 @@ import pytest
 from drone3d.geometry import quaternion_to_rotation_matrix
 from drone3d.datasets import (
     DatasetIdentity,
+    CalibrationPresenceStatus,
     DuplicateTimestampDiagnostic,
     ExactTimestampMetadata,
     RecordIdentity,
@@ -22,6 +27,7 @@ from drone3d.datasets import (
     EuRoCCameraCalibration,
     EuRoCCameraFrame,
     EuRoCCalibrationParseOutcome,
+    EuRoCCalibrationParseSource,
     EuRoCCalibrationSourceValue,
     EuRoCCalibrationValueKind,
     EuRoCDuplicateImageRecord,
@@ -43,6 +49,9 @@ from drone3d.datasets import (
     EuRoCStereoSyncResult,
     EuRoCTimestampMetadata,
     EuRoCTUMPose,
+    parse_yaml_document,
+    source_document_from_bytes,
+    YamlParserConfig,
 )
 from scripts.dataset_loader import FrameSample
 
@@ -357,14 +366,397 @@ def test_calibration_source_value_preserves_raw_text_and_parsed_value():
     )
 
     assert parsed.outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert parsed.presence == CalibrationPresenceStatus.PRESENT
+    assert parsed.parse_source == EuRoCCalibrationParseSource.LEGACY_RAW_TEXT
     assert parsed.raw_text == " [458.0, 457.0, 367.0, 248.0]"
     assert parsed.parsed_value == (458.0, 457.0, 367.0, 248.0)
     assert missing.outcome == EuRoCCalibrationParseOutcome.MISSING
+    assert missing.presence == CalibrationPresenceStatus.MISSING
     assert missing.raw_text is None and missing.parsed_value is None
     assert empty.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert empty.presence == CalibrationPresenceStatus.PRESENT
     assert empty.raw_text == "" and empty.parsed_value is None
     assert whitespace.outcome == EuRoCCalibrationParseOutcome.INVALID
+    assert whitespace.presence == CalibrationPresenceStatus.PRESENT
     assert whitespace.raw_text == "   " and whitespace.parsed_value is None
+
+
+def test_parser_authoritative_source_value_accepts_yaml_numeric_semantics_without_reparsing():
+    value = EuRoCCalibrationSourceValue.from_parsed_value(
+        "mav0/cam0/sensor.yaml",
+        "intrinsics",
+        " [0x1, 2, 3, 4]",
+        EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        (1.0, 2.0, 3.0, 4.0),
+        expected_length=4,
+    )
+
+    assert value.outcome == EuRoCCalibrationParseOutcome.PARSED
+    assert value.parse_source == EuRoCCalibrationParseSource.YAML_PARSER
+    assert value.raw_text == " [0x1, 2, 3, 4]"
+    assert value.parsed_value == (1.0, 2.0, 3.0, 4.0)
+    assert value.parse_source == EuRoCCalibrationParseSource.YAML_PARSER
+    assert replace(value) == value
+    serialized = asdict(value)
+    assert serialized["parse_source"] == EuRoCCalibrationParseSource.YAML_PARSER
+    assert "_parsed_value_is_authoritative" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "parsed_value", "expected_length"),
+    [
+        (" [0x1, 2, 3, 4]", (99.0, 2.0, 3.0, 4.0), 4),
+        (" [1, 2, 3, 4]", (1, 2.0, 3.0, 4.0), 4),
+        (" [1, 2, 3, 4]", (1.0, 2.0, 3.0), 4),
+        (" [1, 2, 3, 4]", (1.0, "2", 3.0, 4.0), 4),
+    ],
+)
+def test_yaml_authority_rejects_raw_parsed_semantic_mismatches(raw_text, parsed_value, expected_length):
+    with pytest.raises(ValueError):
+        EuRoCCalibrationSourceValue.from_parsed_value(
+            "mav0/cam0/sensor.yaml",
+            "intrinsics",
+            raw_text,
+            EuRoCCalibrationValueKind.FLOAT_ARRAY,
+            parsed_value,
+            expected_length=expected_length,
+        )
+
+
+def test_from_dict_rejects_a_yaml_authoritative_raw_parsed_mismatch():
+    payload = _serialized_source_value_payload()
+    payload["raw_text"] = " [0x1, 2, 3, 4]"
+    payload["parsed_value"] = [99.0, 2.0, 3.0, 4.0]
+    encoded = json.dumps(payload)
+
+    with pytest.raises(ValueError, match="inconsistent with raw YAML text"):
+        EuRoCCalibrationSourceValue.from_dict(json.loads(encoded))
+
+
+@pytest.mark.parametrize("parse_source", [
+    EuRoCCalibrationParseSource.YAML_PARSER,
+    EuRoCCalibrationParseSource.LEGACY_RAW_TEXT,
+])
+def test_from_dict_rejects_invalid_outcome_when_declared_parser_accepts_raw_value(parse_source):
+    payload = _serialized_source_value_payload()
+    payload.update({
+        "outcome": EuRoCCalibrationParseOutcome.INVALID.value,
+        "parsed_value": None,
+        "reason": "Claimed invalid despite valid raw input.",
+        "parse_source": parse_source.value,
+    })
+
+    with pytest.raises(ValueError, match="require invalid"):
+        EuRoCCalibrationSourceValue.from_dict(json.loads(json.dumps(payload)))
+
+
+def test_yaml_authority_consistency_byte_limit_boundaries_and_repeat_reconstruction():
+    byte_limit = YamlParserConfig().max_document_bytes
+    for size in (byte_limit - 1, byte_limit):
+        raw_text = "x" * size
+        source_value = EuRoCCalibrationSourceValue.from_parsed_value(
+            "mav0/cam0/sensor.yaml",
+            "distortion_model",
+            raw_text,
+            EuRoCCalibrationValueKind.STRING,
+            raw_text,
+        )
+        payload = source_value.to_dict()
+        for _ in range(2):
+            source_value = EuRoCCalibrationSourceValue.from_dict(payload)
+        assert source_value.parsed_value == raw_text
+
+    oversized = "x" * (byte_limit + 1)
+    with pytest.raises(ValueError, match="exceeds the 65536 byte limit"):
+        EuRoCCalibrationSourceValue.from_parsed_value(
+            "mav0/cam0/sensor.yaml",
+            "distortion_model",
+            oversized,
+            EuRoCCalibrationValueKind.STRING,
+            oversized,
+        )
+
+    multibyte_oversized = "μ" * (byte_limit // 2 + 1)
+    assert len(multibyte_oversized) < byte_limit
+    assert len(multibyte_oversized.encode("utf-8")) > byte_limit
+    with pytest.raises(ValueError, match="exceeds the 65536 byte limit"):
+        EuRoCCalibrationSourceValue.from_parsed_value(
+            "mav0/cam0/sensor.yaml",
+            "distortion_model",
+            multibyte_oversized,
+            EuRoCCalibrationValueKind.STRING,
+            multibyte_oversized,
+        )
+
+    payload = _serialized_source_value_payload()
+    payload.update({
+        "source_key": "distortion_model",
+        "raw_text": oversized,
+        "value_kind": EuRoCCalibrationValueKind.STRING.value,
+        "parsed_value": oversized,
+        "expected_length": None,
+    })
+    for _ in range(2):
+        with pytest.raises(ValueError, match="exceeds the 65536 byte limit"):
+            EuRoCCalibrationSourceValue.from_dict(payload)
+
+
+def test_source_value_json_round_trip_preserves_authority_and_source_location():
+    raw = b"intrinsics: [0x1, 2, 3, 4]\n"
+    document = source_document_from_bytes(
+        raw,
+        source_identifier="mav0/cam0/sensor.yaml",
+        member_path="mav0/cam0/sensor.yaml",
+    )
+    parsed_document = parse_yaml_document(document)
+    value = EuRoCCalibrationSourceValue.from_parsed_value(
+        "mav0/cam0/sensor.yaml",
+        "intrinsics",
+        " [0x1, 2, 3, 4]",
+        EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        (1.0, 2.0, 3.0, 4.0),
+        expected_length=4,
+        source_location=parsed_document.location_for(("intrinsics",)),
+    )
+
+    encoded = json.dumps(value.to_dict())
+    restored = EuRoCCalibrationSourceValue.from_dict(json.loads(encoded))
+
+    assert restored == value
+    assert restored.presence == CalibrationPresenceStatus.PRESENT
+    assert restored.parse_source == EuRoCCalibrationParseSource.YAML_PARSER
+    assert restored.parsed_value == (1.0, 2.0, 3.0, 4.0)
+    assert restored.raw_text == " [0x1, 2, 3, 4]"
+    assert restored.source_location == value.source_location
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "parsed_value"),
+    [
+        (" [1.0, 2.0, 3.0, 4.0]", (1.0, 2.0, 3.0, 4.0)),
+        (" [1.0e+2, 2.5e+2, 3, 4]", (100.0, 250.0, 3.0, 4.0)),
+        (" [0x1, 2, 3, 4]", (1.0, 2.0, 3.0, 4.0)),
+    ],
+)
+def test_authoritative_decimal_scientific_and_hex_values_survive_copy_and_json(raw_text, parsed_value):
+    source_value = EuRoCCalibrationSourceValue.from_parsed_value(
+        "mav0/cam0/sensor.yaml",
+        "intrinsics",
+        raw_text,
+        EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        parsed_value,
+        expected_length=4,
+    )
+
+    restored = EuRoCCalibrationSourceValue.from_dict(
+        json.loads(json.dumps(source_value.to_dict()))
+    )
+    assert restored == source_value
+    assert restored.parse_source == EuRoCCalibrationParseSource.YAML_PARSER
+    assert replace(source_value) == source_value
+    assert copy.copy(source_value) == source_value
+    assert copy.deepcopy(source_value) == source_value
+
+
+def _serialized_source_value_payload():
+    return EuRoCCalibrationSourceValue.from_parsed_value(
+        "mav0/cam0/sensor.yaml",
+        "intrinsics",
+        " [1.0, 2.0, 3.0, 4.0]",
+        EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        (1.0, 2.0, 3.0, 4.0),
+        expected_length=4,
+    ).to_dict()
+
+
+@pytest.mark.parametrize(
+    "required_field",
+    [
+        "schema_version",
+        "source_member",
+        "source_key",
+        "raw_text",
+        "outcome",
+        "value_kind",
+        "parsed_value",
+        "reason",
+        "expected_length",
+        "source_location",
+        "presence",
+        "parse_source",
+    ],
+)
+def test_from_dict_rejects_every_missing_version_one_field(required_field):
+    payload = _serialized_source_value_payload()
+    payload.pop(required_field)
+
+    with pytest.raises(ValueError, match="missing required fields"):
+        EuRoCCalibrationSourceValue.from_dict(payload)
+
+
+@pytest.mark.parametrize(
+    ("version", "message"),
+    [
+        (True, "must be an integer"),
+        (1.0, "must be an integer"),
+        ("1", "must be an integer"),
+        (None, "must be an integer"),
+        (2, "Unsupported serialized source-value schema version: 2"),
+    ],
+)
+def test_from_dict_validates_exact_schema_version_type_and_value(version, message):
+    payload = _serialized_source_value_payload()
+    payload["schema_version"] = version
+
+    with pytest.raises(ValueError, match=message):
+        EuRoCCalibrationSourceValue.from_dict(payload)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "invalid_value", "message"),
+    [
+        ("source_member", 1, "source_member must be a string"),
+        ("source_key", None, "source_key must be a string"),
+        ("raw_text", 1, "raw_text must be a string or None"),
+        ("outcome", 1, "outcome must be a string enum value"),
+        ("value_kind", "OTHER", "value_kind has unsupported value"),
+        ("parsed_value", {"value": 1}, "parsed_value must be a scalar"),
+        ("reason", 1, "reason must be a string or None"),
+        ("expected_length", True, "expected_length must be a positive integer"),
+        ("source_location", 1, "source_location must be a mapping or None"),
+        ("presence", "PRESENT?", "presence has unsupported value"),
+        ("parse_source", "YAML", "parse_source has unsupported value"),
+    ],
+)
+def test_from_dict_rejects_incorrect_version_one_field_types(field_name, invalid_value, message):
+    payload = _serialized_source_value_payload()
+    payload[field_name] = invalid_value
+
+    with pytest.raises(ValueError, match=message):
+        EuRoCCalibrationSourceValue.from_dict(payload)
+
+
+def test_from_dict_rejects_unknown_and_misspelled_fields():
+    payload = _serialized_source_value_payload()
+    payload["parse_soruce"] = payload.pop("parse_source")
+
+    with pytest.raises(ValueError, match="unknown fields: parse_soruce"):
+        EuRoCCalibrationSourceValue.from_dict(payload)
+
+
+def test_from_dict_rejects_non_string_outer_keys():
+    payload = _serialized_source_value_payload()
+    payload[1] = "unexpected"
+
+    with pytest.raises(ValueError, match="keys must be strings"):
+        EuRoCCalibrationSourceValue.from_dict(payload)
+
+
+def test_from_dict_validates_nested_source_location_and_anchor_fields():
+    payload = _serialized_source_value_payload()
+    payload["source_location"] = {
+        "document_id": "mav0/cam0/sensor.yaml",
+        "member_path": "mav0/cam0/sensor.yaml",
+        "field_path": ["intrinsics"],
+        "start_line": 1,
+        "start_column": 13,
+        "end_line": 1,
+        "end_column": 31,
+        "start_offset": 12,
+        "end_offset": 30,
+        "source_span": "[1.0, 2.0, 3.0, 4.0]",
+        "origin": "DIRECT",
+        "anchor_definition": None,
+    }
+    for field_name, invalid_value in (
+        ("start_line", True),
+        ("field_path", ("intrinsics",)),
+        ("origin", "UNKNOWN_ORIGIN"),
+    ):
+        malformed = json.loads(json.dumps(payload))
+        malformed["source_location"][field_name] = invalid_value
+        with pytest.raises(ValueError):
+            EuRoCCalibrationSourceValue.from_dict(malformed)
+
+    del payload["source_location"]["source_span"]
+    with pytest.raises(ValueError, match="source_location is missing required fields: source_span"):
+        EuRoCCalibrationSourceValue.from_dict(payload)
+
+    payload["source_location"]["source_span"] = "[1.0, 2.0, 3.0, 4.0]"
+    payload["source_location"]["anchor_definition"] = {
+        "document_id": "mav0/cam0/sensor.yaml",
+        "field_path": ["shared"],
+        "start_offset": 0,
+    }
+    with pytest.raises(ValueError, match="anchor_definition is missing required fields: end_offset"):
+        EuRoCCalibrationSourceValue.from_dict(payload)
+
+
+def test_source_value_serialization_preserves_legacy_and_not_attempted_states():
+    legacy = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/cam0/sensor.yaml",
+        "intrinsics",
+        " [1.0, 2.0, 3.0, 4.0]",
+        EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        expected_length=4,
+    )
+    missing = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/cam0/sensor.yaml",
+        "distortion_model",
+        None,
+        EuRoCCalibrationValueKind.STRING,
+    )
+    unknown = EuRoCCalibrationSourceValue(
+        source_member="mav0/cam0/sensor.yaml",
+        source_key="intrinsics",
+        raw_text=None,
+        outcome=EuRoCCalibrationParseOutcome.NOT_ATTEMPTED,
+        value_kind=EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        reason="Document parsing failed.",
+        expected_length=4,
+        presence=CalibrationPresenceStatus.UNKNOWN,
+        parse_source=EuRoCCalibrationParseSource.NOT_ATTEMPTED,
+    )
+    invalid = EuRoCCalibrationSourceValue(
+        source_member="mav0/cam0/sensor.yaml",
+        source_key="intrinsics",
+        raw_text=' ["1", 2, 3, 4]',
+        outcome=EuRoCCalibrationParseOutcome.INVALID,
+        value_kind=EuRoCCalibrationValueKind.FLOAT_ARRAY,
+        reason="Numeric-looking strings are unsupported.",
+        expected_length=4,
+        parse_source=EuRoCCalibrationParseSource.YAML_PARSER,
+    )
+
+    for source_value in (legacy, missing, unknown, invalid):
+        restored = EuRoCCalibrationSourceValue.from_dict(
+            json.loads(json.dumps(source_value.to_dict()))
+        )
+        assert restored == source_value
+        assert replace(source_value) == source_value
+    assert legacy.parse_source == EuRoCCalibrationParseSource.LEGACY_RAW_TEXT
+    assert missing.presence == CalibrationPresenceStatus.MISSING
+    assert unknown.presence == CalibrationPresenceStatus.UNKNOWN
+    assert invalid.parse_source == EuRoCCalibrationParseSource.YAML_PARSER
+
+
+def test_camera_defaulted_distortion_metadata_survives_replace():
+    missing_model = EuRoCCalibrationSourceValue.from_raw_text(
+        "mav0/cam0/sensor.yaml",
+        "distortion_model",
+        None,
+        EuRoCCalibrationValueKind.STRING,
+    )
+    defaulted = replace(
+        valid_calibration(),
+        source_values={"distortion_model": missing_model},
+        component_evidence=None,
+        distortion_model_defaulted=True,
+    )
+
+    assert replace(defaulted).distortion_model_defaulted is True
+    assert defaulted.source_values["distortion_model"].presence == CalibrationPresenceStatus.MISSING
+    assert "distortion_model_defaulted" in {item.name for item in fields(defaulted)}
 
 
 @pytest.mark.parametrize(

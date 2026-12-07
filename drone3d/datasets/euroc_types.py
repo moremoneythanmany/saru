@@ -28,8 +28,12 @@ from .contracts import (
     DatasetIdentity,
     SequenceIdentity,
     SourceLocation,
+    SourceSpanReference,
+    SourceValueOrigin,
     TimestampRegressionDiagnostic,
+    YamlParseOutcome,
 )
+from .yaml_source import YamlParserConfig, parse_yaml_document, source_document_from_bytes
 
 
 def _readonly_copy(value: np.ndarray, *, shape: Tuple[int, ...], name: str) -> np.ndarray:
@@ -63,8 +67,15 @@ def asl_quaternion_to_saru_wxyz(source_quaternion_wxyz: np.ndarray) -> np.ndarra
 
 class EuRoCCalibrationParseOutcome(str, Enum):
     MISSING = "MISSING"
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
     PARSED = "PARSED"
     INVALID = "INVALID"
+
+
+class EuRoCCalibrationParseSource(str, Enum):
+    LEGACY_RAW_TEXT = "LEGACY_RAW_TEXT"
+    YAML_PARSER = "YAML_PARSER"
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
 
 
 class EuRoCCalibrationValueKind(str, Enum):
@@ -73,6 +84,45 @@ class EuRoCCalibrationValueKind(str, Enum):
     INTEGER_ARRAY = "INTEGER_ARRAY"
     FLOAT_ARRAY = "FLOAT_ARRAY"
     TRANSFORM_4X4 = "TRANSFORM_4X4"
+
+
+_SOURCE_VALUE_SERIALIZED_FIELDS = frozenset({
+    "schema_version",
+    "source_member",
+    "source_key",
+    "raw_text",
+    "outcome",
+    "value_kind",
+    "parsed_value",
+    "reason",
+    "expected_length",
+    "source_location",
+    "presence",
+    "parse_source",
+})
+_SOURCE_LOCATION_SERIALIZED_FIELDS = frozenset({
+    "document_id",
+    "member_path",
+    "field_path",
+    "start_line",
+    "start_column",
+    "end_line",
+    "end_column",
+    "start_offset",
+    "end_offset",
+    "source_span",
+    "origin",
+    "anchor_definition",
+})
+_SOURCE_SPAN_REFERENCE_SERIALIZED_FIELDS = frozenset({
+    "document_id",
+    "field_path",
+    "start_offset",
+    "end_offset",
+})
+
+
+SUPPORTED_CAMERA_DISTORTION_MODELS = frozenset({"radial-tangential"})
 
 
 def _parse_calibration_source_text(
@@ -129,6 +179,147 @@ def _parse_calibration_source_text(
     return tuple(components)
 
 
+def _validate_parsed_calibration_value(
+    parsed_value: object,
+    value_kind: EuRoCCalibrationValueKind,
+    expected_length: Optional[int],
+) -> None:
+    if value_kind == EuRoCCalibrationValueKind.STRING:
+        if not isinstance(parsed_value, str) or not parsed_value.strip():
+            raise ValueError("Parsed source value must be a non-empty string.")
+        return
+    if value_kind == EuRoCCalibrationValueKind.FLOAT:
+        if isinstance(parsed_value, bool) or not isinstance(parsed_value, (int, float)):
+            raise ValueError("Parsed source value must be numeric.")
+        if not np.isfinite(parsed_value):
+            raise ValueError("Parsed source number is not finite.")
+        return
+    if not isinstance(parsed_value, tuple):
+        raise ValueError("Parsed source array value must be a tuple.")
+    if expected_length is not None and len(parsed_value) != expected_length:
+        raise ValueError(f"Expected {expected_length} values, received {len(parsed_value)}.")
+    if value_kind == EuRoCCalibrationValueKind.INTEGER_ARRAY:
+        if any(isinstance(item, bool) or not isinstance(item, int) for item in parsed_value):
+            raise ValueError("Parsed integer array contains a non-integer value.")
+        return
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in parsed_value):
+        raise ValueError("Parsed source array contains a non-numeric value.")
+    if not all(np.isfinite(item) for item in parsed_value):
+        raise ValueError("Parsed source array contains a non-finite value.")
+
+
+def _normalize_yaml_calibration_value(
+    value: object,
+    value_kind: EuRoCCalibrationValueKind,
+    expected_length: Optional[int],
+) -> object:
+    if value_kind == EuRoCCalibrationValueKind.STRING:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Source value must be a non-empty YAML string.")
+        return value
+
+    if value_kind == EuRoCCalibrationValueKind.FLOAT:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Source value must be a YAML number.")
+        number = float(value)
+        if not np.isfinite(number):
+            raise ValueError("Source number is not finite.")
+        return number
+
+    if value_kind == EuRoCCalibrationValueKind.TRANSFORM_4X4:
+        if not isinstance(value, Mapping):
+            raise ValueError("T_BS must contain cols, rows, and data fields.")
+        columns, rows, data = value.get("cols"), value.get("rows"), value.get("data")
+        if (
+            isinstance(columns, bool)
+            or not isinstance(columns, int)
+            or isinstance(rows, bool)
+            or not isinstance(rows, int)
+            or columns != 4
+            or rows != 4
+        ):
+            raise ValueError("T_BS must declare four columns and four rows.")
+        components_value = data
+    else:
+        components_value = value
+
+    if not isinstance(components_value, (tuple, list)):
+        raise ValueError("Array source value must use YAML sequence notation.")
+    components = tuple(components_value)
+    if expected_length is not None and len(components) != expected_length:
+        raise ValueError(f"Expected {expected_length} values, received {len(components)}.")
+    if value_kind == EuRoCCalibrationValueKind.INTEGER_ARRAY:
+        if any(isinstance(item, bool) or not isinstance(item, int) for item in components):
+            raise ValueError("Integer array contains a non-integer value.")
+        return components
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in components):
+        raise ValueError("Source array contains a non-numeric value.")
+    normalized = tuple(float(item) for item in components)
+    if not all(np.isfinite(item) for item in normalized):
+        if value_kind == EuRoCCalibrationValueKind.TRANSFORM_4X4:
+            raise ValueError("T_BS contains a non-finite value.")
+        raise ValueError("Source array contains a non-finite value.")
+    return normalized
+
+
+def _yaml_semantics_from_raw_text(
+    raw_text: str,
+    source_member: str,
+    source_key: str,
+    value_kind: EuRoCCalibrationValueKind,
+    expected_length: Optional[int],
+    source_location: Optional[SourceLocation] = None,
+) -> object:
+    if not raw_text.strip():
+        raise ValueError("YAML_PARSER source values require non-empty raw_text.")
+    config = YamlParserConfig(
+        root_must_be_mapping=False,
+    )
+    if len(raw_text) > config.max_document_bytes:
+        raise ValueError(
+            f"YAML_PARSER raw_text exceeds the {config.max_document_bytes} byte limit."
+        )
+
+    def parse_fragment(fragment: str) -> object:
+        raw_bytes = fragment.encode("utf-8")
+        if len(raw_bytes) > config.max_document_bytes:
+            raise ValueError(
+                f"YAML_PARSER raw_text exceeds the {config.max_document_bytes} byte limit."
+            )
+        document = source_document_from_bytes(
+            raw_bytes,
+            source_identifier=f"{source_member}#{source_key}",
+            member_path=source_member,
+            config=config,
+        )
+        result = parse_yaml_document(document, config=config)
+        if result.outcome != YamlParseOutcome.PARSED:
+            raise ValueError("YAML_PARSER raw_text does not contain one valid YAML value.")
+        return _normalize_yaml_calibration_value(result.value, value_kind, expected_length)
+
+    try:
+        return parse_fragment(raw_text)
+    except (TypeError, ValueError, OverflowError) as original_error:
+        if source_location is None or source_location.start_column <= 1:
+            raise original_error
+        indented_fragment = " " * (source_location.start_column - 1) + raw_text
+        try:
+            return parse_fragment(indented_fragment)
+        except (TypeError, ValueError, OverflowError):
+            raise original_error
+
+
+def _same_yaml_semantics(expected: object, actual: object) -> bool:
+    if type(expected) is not type(actual):
+        return False
+    if isinstance(expected, tuple):
+        return len(expected) == len(actual) and all(
+            _same_yaml_semantics(expected_item, actual_item)
+            for expected_item, actual_item in zip(expected, actual)
+        )
+    return expected == actual
+
+
 @dataclass(frozen=True)
 class EuRoCCalibrationSourceValue:
     """One EuRoC YAML field with exact source text and parse-only evidence."""
@@ -142,6 +333,8 @@ class EuRoCCalibrationSourceValue:
     reason: Optional[str] = None
     expected_length: Optional[int] = None
     source_location: Optional[SourceLocation] = None
+    presence: Optional[CalibrationPresenceStatus] = None
+    parse_source: Optional[EuRoCCalibrationParseSource] = None
 
     @classmethod
     def from_raw_text(
@@ -188,6 +381,253 @@ class EuRoCCalibrationSourceValue:
             source_location=source_location,
         )
 
+    @classmethod
+    def from_parsed_value(
+        cls,
+        source_member: str,
+        source_key: str,
+        raw_text: str,
+        value_kind: EuRoCCalibrationValueKind,
+        parsed_value: object,
+        expected_length: Optional[int] = None,
+        source_location: Optional[SourceLocation] = None,
+    ) -> "EuRoCCalibrationSourceValue":
+        """Retain a value already interpreted by the authoritative source parser."""
+        return cls(
+            source_member=source_member,
+            source_key=source_key,
+            raw_text=raw_text,
+            outcome=EuRoCCalibrationParseOutcome.PARSED,
+            value_kind=value_kind,
+            parsed_value=parsed_value,
+            expected_length=expected_length,
+            source_location=source_location,
+            parse_source=EuRoCCalibrationParseSource.YAML_PARSER,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a versioned JSON-compatible representation of this source value."""
+        location = self.source_location
+        anchor = location.anchor_definition if location is not None else None
+        serialized_location = None
+        if location is not None:
+            serialized_location = {
+                "document_id": location.document_id,
+                "member_path": location.member_path,
+                "field_path": list(location.field_path),
+                "start_line": location.start_line,
+                "start_column": location.start_column,
+                "end_line": location.end_line,
+                "end_column": location.end_column,
+                "start_offset": location.start_offset,
+                "end_offset": location.end_offset,
+                "source_span": location.source_span,
+                "origin": location.origin.value,
+                "anchor_definition": None if anchor is None else {
+                    "document_id": anchor.document_id,
+                    "field_path": list(anchor.field_path),
+                    "start_offset": anchor.start_offset,
+                    "end_offset": anchor.end_offset,
+                },
+            }
+        parsed_value = self.parsed_value
+        if isinstance(parsed_value, tuple):
+            parsed_value = list(parsed_value)
+        return {
+            "schema_version": 1,
+            "source_member": self.source_member,
+            "source_key": self.source_key,
+            "raw_text": self.raw_text,
+            "outcome": self.outcome.value,
+            "value_kind": self.value_kind.value,
+            "parsed_value": parsed_value,
+            "reason": self.reason,
+            "expected_length": self.expected_length,
+            "source_location": serialized_location,
+            "presence": self.presence.value,
+            "parse_source": self.parse_source.value,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> "EuRoCCalibrationSourceValue":
+        """Reconstruct a source value emitted by ``to_dict`` (schema version 1)."""
+        if not isinstance(data, Mapping):
+            raise ValueError("Serialized source value must be a mapping.")
+
+        if any(type(key) is not str for key in data):
+            raise ValueError("Serialized source-value keys must be strings.")
+        keys = set(data)
+        missing_fields = sorted(_SOURCE_VALUE_SERIALIZED_FIELDS - keys)
+        unknown_fields = sorted(keys - _SOURCE_VALUE_SERIALIZED_FIELDS)
+        if missing_fields or unknown_fields:
+            details = []
+            if missing_fields:
+                details.append(f"missing required fields: {', '.join(missing_fields)}")
+            if unknown_fields:
+                details.append(f"unknown fields: {', '.join(unknown_fields)}")
+            raise ValueError("Serialized source value has " + "; ".join(details) + ".")
+
+        schema_version = data["schema_version"]
+        if type(schema_version) is not int:
+            raise ValueError("Serialized source-value schema_version must be an integer.")
+        if schema_version != 1:
+            raise ValueError(f"Unsupported serialized source-value schema version: {schema_version}.")
+
+        def require_string(field_name: str, *, nullable: bool = False) -> Optional[str]:
+            value = data[field_name]
+            if nullable and value is None:
+                return None
+            if type(value) is not str:
+                expected = "a string or None" if nullable else "a string"
+                raise ValueError(f"Serialized {field_name} must be {expected}.")
+            return value
+
+        def require_enum(field_name: str, enum_type: type[Enum]) -> Enum:
+            value = data[field_name]
+            if type(value) is not str:
+                raise ValueError(f"Serialized {field_name} must be a string enum value.")
+            try:
+                return enum_type(value)
+            except ValueError as exc:
+                raise ValueError(f"Serialized {field_name} has unsupported value {value!r}.") from exc
+
+        source_member = require_string("source_member")
+        source_key = require_string("source_key")
+        raw_text = require_string("raw_text", nullable=True)
+        reason = require_string("reason", nullable=True)
+        outcome = require_enum("outcome", EuRoCCalibrationParseOutcome)
+        value_kind = require_enum("value_kind", EuRoCCalibrationValueKind)
+        presence = require_enum("presence", CalibrationPresenceStatus)
+        parse_source = require_enum("parse_source", EuRoCCalibrationParseSource)
+
+        expected_length = data["expected_length"]
+        if expected_length is not None and (type(expected_length) is not int or expected_length < 1):
+            raise ValueError("Serialized expected_length must be a positive integer or None.")
+
+        parsed_value = data["parsed_value"]
+        if parsed_value is not None:
+            if type(parsed_value) not in {str, int, float, bool, list}:
+                raise ValueError("Serialized parsed_value must be a scalar, list, or None.")
+            if isinstance(parsed_value, list) and any(
+                item is not None and type(item) not in {str, int, float, bool}
+                for item in parsed_value
+            ):
+                raise ValueError("Serialized parsed_value lists must contain only scalar JSON values.")
+            if isinstance(parsed_value, list):
+                parsed_value = tuple(parsed_value)
+
+        location_data = data.get("source_location")
+        source_location = None
+        if location_data is not None:
+            if not isinstance(location_data, Mapping):
+                raise ValueError("Serialized source_location must be a mapping or None.")
+            if any(type(key) is not str for key in location_data):
+                raise ValueError("Serialized source_location keys must be strings.")
+            location_keys = set(location_data)
+            missing_location_fields = sorted(_SOURCE_LOCATION_SERIALIZED_FIELDS - location_keys)
+            unknown_location_fields = sorted(location_keys - _SOURCE_LOCATION_SERIALIZED_FIELDS)
+            if missing_location_fields:
+                raise ValueError(
+                    "Serialized source_location is missing required fields: "
+                    + ", ".join(missing_location_fields)
+                    + "."
+                )
+            if unknown_location_fields:
+                raise ValueError(
+                    "Serialized source_location has unknown fields: "
+                    + ", ".join(unknown_location_fields)
+                    + "."
+                )
+
+            def require_location_string(field_name: str, *, nullable: bool = False) -> Optional[str]:
+                value = location_data[field_name]
+                if nullable and value is None:
+                    return None
+                if type(value) is not str:
+                    expected = "a string or None" if nullable else "a string"
+                    raise ValueError(f"Serialized source_location.{field_name} must be {expected}.")
+                return value
+
+            def require_location_integer(field_name: str) -> int:
+                value = location_data[field_name]
+                if type(value) is not int:
+                    raise ValueError(f"Serialized source_location.{field_name} must be an integer.")
+                return value
+
+            field_path = location_data["field_path"]
+            if type(field_path) is not list or any(type(part) not in {str, int} for part in field_path):
+                raise ValueError("Serialized source_location.field_path must be a list of strings and integers.")
+            origin = location_data["origin"]
+            if type(origin) is not str:
+                raise ValueError("Serialized source_location.origin must be a string enum value.")
+            try:
+                location_origin = SourceValueOrigin(origin)
+            except ValueError as exc:
+                raise ValueError(f"Serialized source_location.origin has unsupported value {origin!r}.") from exc
+            anchor_data = location_data["anchor_definition"]
+            anchor = None
+            if anchor_data is not None:
+                if not isinstance(anchor_data, Mapping):
+                    raise ValueError("Serialized anchor_definition must be a mapping or None.")
+                if any(type(key) is not str for key in anchor_data):
+                    raise ValueError("Serialized anchor_definition keys must be strings.")
+                anchor_keys = set(anchor_data)
+                missing_anchor_fields = sorted(_SOURCE_SPAN_REFERENCE_SERIALIZED_FIELDS - anchor_keys)
+                unknown_anchor_fields = sorted(anchor_keys - _SOURCE_SPAN_REFERENCE_SERIALIZED_FIELDS)
+                if missing_anchor_fields:
+                    raise ValueError(
+                        "Serialized anchor_definition is missing required fields: "
+                        + ", ".join(missing_anchor_fields)
+                        + "."
+                    )
+                if unknown_anchor_fields:
+                    raise ValueError(
+                        "Serialized anchor_definition has unknown fields: "
+                        + ", ".join(unknown_anchor_fields)
+                        + "."
+                    )
+                anchor_path = anchor_data["field_path"]
+                if type(anchor_path) is not list or any(type(part) not in {str, int} for part in anchor_path):
+                    raise ValueError("Serialized anchor_definition.field_path must be a list of strings and integers.")
+                for field_name in ("start_offset", "end_offset"):
+                    if type(anchor_data[field_name]) is not int:
+                        raise ValueError(f"Serialized anchor_definition.{field_name} must be an integer.")
+                if type(anchor_data["document_id"]) is not str:
+                    raise ValueError("Serialized anchor_definition.document_id must be a string.")
+                anchor = SourceSpanReference(
+                    document_id=anchor_data["document_id"],
+                    field_path=tuple(anchor_path),
+                    start_offset=anchor_data["start_offset"],
+                    end_offset=anchor_data["end_offset"],
+                )
+            source_location = SourceLocation(
+                document_id=require_location_string("document_id"),
+                member_path=require_location_string("member_path", nullable=True),
+                field_path=tuple(field_path),
+                start_line=require_location_integer("start_line"),
+                start_column=require_location_integer("start_column"),
+                end_line=require_location_integer("end_line"),
+                end_column=require_location_integer("end_column"),
+                start_offset=require_location_integer("start_offset"),
+                end_offset=require_location_integer("end_offset"),
+                source_span=require_location_string("source_span"),
+                origin=location_origin,
+                anchor_definition=anchor,
+            )
+        return cls(
+            source_member=source_member,
+            source_key=source_key,
+            raw_text=raw_text,
+            outcome=outcome,
+            value_kind=value_kind,
+            parsed_value=parsed_value,
+            reason=reason,
+            expected_length=expected_length,
+            source_location=source_location,
+            presence=presence,
+            parse_source=parse_source,
+        )
+
     def __post_init__(self) -> None:
         for name, value in (("source_member", self.source_member), ("source_key", self.source_key)):
             if not isinstance(value, str) or not value.strip():
@@ -196,6 +636,36 @@ class EuRoCCalibrationSourceValue:
             raise ValueError("outcome must be an EuRoCCalibrationParseOutcome.")
         if not isinstance(self.value_kind, EuRoCCalibrationValueKind):
             raise ValueError("value_kind must be an EuRoCCalibrationValueKind.")
+        if self.parse_source is None:
+            inferred_source = (
+                EuRoCCalibrationParseSource.NOT_ATTEMPTED
+                if self.outcome in {
+                    EuRoCCalibrationParseOutcome.MISSING,
+                    EuRoCCalibrationParseOutcome.NOT_ATTEMPTED,
+                }
+                else EuRoCCalibrationParseSource.LEGACY_RAW_TEXT
+            )
+            object.__setattr__(self, "parse_source", inferred_source)
+        elif not isinstance(self.parse_source, EuRoCCalibrationParseSource):
+            raise ValueError("parse_source must be a EuRoCCalibrationParseSource or None.")
+        if self.presence is None:
+            inferred_presence = {
+                EuRoCCalibrationParseOutcome.MISSING: CalibrationPresenceStatus.MISSING,
+                EuRoCCalibrationParseOutcome.NOT_ATTEMPTED: CalibrationPresenceStatus.UNKNOWN,
+                EuRoCCalibrationParseOutcome.PARSED: CalibrationPresenceStatus.PRESENT,
+                EuRoCCalibrationParseOutcome.INVALID: CalibrationPresenceStatus.PRESENT,
+            }[self.outcome]
+            object.__setattr__(self, "presence", inferred_presence)
+        elif not isinstance(self.presence, CalibrationPresenceStatus):
+            raise ValueError("presence must be a CalibrationPresenceStatus or None.")
+        expected_presence = {
+            EuRoCCalibrationParseOutcome.MISSING: CalibrationPresenceStatus.MISSING,
+            EuRoCCalibrationParseOutcome.NOT_ATTEMPTED: CalibrationPresenceStatus.UNKNOWN,
+            EuRoCCalibrationParseOutcome.PARSED: CalibrationPresenceStatus.PRESENT,
+            EuRoCCalibrationParseOutcome.INVALID: CalibrationPresenceStatus.PRESENT,
+        }[self.outcome]
+        if self.presence != expected_presence:
+            raise ValueError(f"{self.outcome.value} source values require {expected_presence.value} presence.")
         if self.source_location is not None:
             if not isinstance(self.source_location, SourceLocation):
                 raise ValueError("source_location must be a SourceLocation or None.")
@@ -211,23 +681,80 @@ class EuRoCCalibrationSourceValue:
             raise ValueError("expected_length must be a positive integer or None.")
 
         if self.outcome == EuRoCCalibrationParseOutcome.MISSING:
+            if self.parse_source != EuRoCCalibrationParseSource.NOT_ATTEMPTED:
+                raise ValueError("MISSING source values must have parse_source NOT_ATTEMPTED.")
             if self.raw_text is not None or self.parsed_value is not None:
                 raise ValueError("MISSING source values must not have raw_text or parsed_value.")
             if not self.reason:
                 raise ValueError("MISSING source values require a reason.")
             return
 
+        if self.outcome == EuRoCCalibrationParseOutcome.NOT_ATTEMPTED:
+            if self.parse_source != EuRoCCalibrationParseSource.NOT_ATTEMPTED:
+                raise ValueError("NOT_ATTEMPTED source values must have parse_source NOT_ATTEMPTED.")
+            if self.raw_text is not None or self.parsed_value is not None:
+                raise ValueError("NOT_ATTEMPTED source values must not have raw_text or parsed_value.")
+            if not self.reason:
+                raise ValueError("NOT_ATTEMPTED source values require a reason.")
+            return
+
         if not isinstance(self.raw_text, str):
             raise ValueError("Present source values require raw_text.")
         if self.outcome == EuRoCCalibrationParseOutcome.INVALID:
+            if self.parse_source == EuRoCCalibrationParseSource.NOT_ATTEMPTED:
+                raise ValueError("INVALID source values must have an attempted parse source.")
             if self.parsed_value is not None:
                 raise ValueError("INVALID source values must not have parsed_value.")
             if not self.reason:
                 raise ValueError("INVALID source values require a reason.")
+            if self.parse_source == EuRoCCalibrationParseSource.YAML_PARSER:
+                try:
+                    _yaml_semantics_from_raw_text(
+                        self.raw_text,
+                        self.source_member,
+                        self.source_key,
+                        self.value_kind,
+                        self.expected_length,
+                        self.source_location,
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    raise ValueError("INVALID YAML_PARSER source values require invalid YAML field semantics.")
+            else:
+                try:
+                    _parse_calibration_source_text(
+                        self.raw_text,
+                        self.value_kind,
+                        self.expected_length,
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    raise ValueError("INVALID LEGACY_RAW_TEXT source values require invalid raw text.")
             return
 
         if self.reason is not None:
             raise ValueError("PARSED source values must not have a failure reason.")
+        if self.parse_source == EuRoCCalibrationParseSource.NOT_ATTEMPTED:
+            raise ValueError("PARSED source values must have an attempted parse source.")
+        if self.parse_source == EuRoCCalibrationParseSource.YAML_PARSER:
+            _validate_parsed_calibration_value(
+                self.parsed_value,
+                self.value_kind,
+                self.expected_length,
+            )
+            raw_semantics = _yaml_semantics_from_raw_text(
+                self.raw_text,
+                self.source_member,
+                self.source_key,
+                self.value_kind,
+                self.expected_length,
+                self.source_location,
+            )
+            if not _same_yaml_semantics(raw_semantics, self.parsed_value):
+                raise ValueError("parsed_value is inconsistent with raw YAML text.")
+            return
         try:
             parsed = _parse_calibration_source_text(
                 self.raw_text,
@@ -300,6 +827,12 @@ def _source_value_component_evidence(
     source_provenance = (source,)
     if source_value.outcome == EuRoCCalibrationParseOutcome.MISSING:
         presence = CalibrationPresenceStatus.MISSING
+        parse_status = CalibrationParseStatus.NOT_ATTEMPTED
+        parse_reason = None
+        structure_status = CalibrationStructureStatus.NOT_ASSESSED
+        structure_reason = None
+    elif source_value.outcome == EuRoCCalibrationParseOutcome.NOT_ATTEMPTED:
+        presence = CalibrationPresenceStatus.UNKNOWN
         parse_status = CalibrationParseStatus.NOT_ATTEMPTED
         parse_reason = None
         structure_status = CalibrationStructureStatus.NOT_ASSESSED
@@ -383,7 +916,7 @@ def _camera_component_evidence(
             structural_check_performed = True
 
         frame_claim = None
-        if source_key == "T_BS" and source_value.outcome != EuRoCCalibrationParseOutcome.MISSING:
+        if source_key == "T_BS" and source_value.presence == CalibrationPresenceStatus.PRESENT:
             frame_claim = CalibrationFrameClaim(convention="T_BS")
         failure_reason = (
             structural_failure[1]
@@ -449,11 +982,11 @@ def _imu_component_evidence(
                 structural_check_performed = True
 
         frame_claim = None
-        if source_key == "T_BS" and source_value.outcome != EuRoCCalibrationParseOutcome.MISSING:
+        if source_key == "T_BS" and source_value.presence == CalibrationPresenceStatus.PRESENT:
             frame_claim = CalibrationFrameClaim(convention="T_BS")
         unit_status = CalibrationUnitStatus.UNKNOWN
         unit = None
-        if source_key == "rate_hz" and source_value.outcome != EuRoCCalibrationParseOutcome.MISSING:
+        if source_key == "rate_hz" and source_value.presence == CalibrationPresenceStatus.PRESENT:
             unit_status = CalibrationUnitStatus.SOURCE_DECLARED
             unit = "Hz"
 
@@ -590,6 +1123,7 @@ class EuRoCCameraCalibration:
     reason: Optional[str] = None
     source_values: Mapping[str, EuRoCCalibrationSourceValue] = field(default_factory=dict)
     component_evidence: Optional[Mapping[str, CalibrationComponentEvidence]] = None
+    distortion_model_defaulted: bool = False
 
     def __post_init__(self) -> None:
         if self.camera_name not in {"cam0", "cam1"}:
@@ -606,8 +1140,10 @@ class EuRoCCameraCalibration:
 
         distortion = _readonly_copy(self.distortion_coefficients, shape=(4,), name="distortion_coefficients")
         object.__setattr__(self, "distortion_coefficients", distortion)
-        if self.distortion_model != "radial-tangential":
-            raise ValueError("distortion_model must be 'radial-tangential'.")
+        if self.distortion_model not in SUPPORTED_CAMERA_DISTORTION_MODELS:
+            raise ValueError(f"Unsupported distortion_model {self.distortion_model!r}.")
+        if not isinstance(self.distortion_model_defaulted, bool):
+            raise ValueError("distortion_model_defaulted must be a boolean.")
         for name, value in (("original_width", self.original_width), ("original_height", self.original_height)):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer.")
@@ -642,6 +1178,11 @@ class EuRoCCameraCalibration:
             raise ValueError(f"Unsupported calibration status '{self.status}'.")
         source_values = _immutable_calibration_source_values(self.source_values, name="source_values")
         object.__setattr__(self, "source_values", source_values)
+        if self.distortion_model_defaulted and (
+            source_values.get("distortion_model") is None
+            or source_values["distortion_model"].outcome != EuRoCCalibrationParseOutcome.MISSING
+        ):
+            raise ValueError("Defaulted distortion models require a missing source declaration.")
         component_evidence = self.component_evidence
         if component_evidence is None:
             component_evidence = (

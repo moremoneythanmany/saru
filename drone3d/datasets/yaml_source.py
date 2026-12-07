@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, BinaryIO, Optional, Tuple, Union
@@ -69,6 +70,7 @@ class YamlParseResult:
     locations: Tuple[SourceLocation, ...] = ()
     reason: Optional[str] = None
     error_location: Optional[SourceLocation] = None
+    key_locations: Tuple[SourceLocation, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.document, SourceDocument):
@@ -79,6 +81,10 @@ class YamlParseResult:
         if not all(isinstance(location, SourceLocation) for location in locations):
             raise ValueError("locations must contain SourceLocation records.")
         object.__setattr__(self, "locations", locations)
+        key_locations = tuple(self.key_locations)
+        if not all(isinstance(location, SourceLocation) for location in key_locations):
+            raise ValueError("key_locations must contain SourceLocation records.")
+        object.__setattr__(self, "key_locations", key_locations)
         if self.reason is not None and not self.reason.strip():
             raise ValueError("reason must be non-empty when supplied.")
         if self.error_location is not None and not isinstance(self.error_location, SourceLocation):
@@ -92,6 +98,9 @@ class YamlParseResult:
 
     def location_for(self, field_path: FieldPath) -> Optional[SourceLocation]:
         return next((location for location in self.locations if location.field_path == tuple(field_path)), None)
+
+    def key_location_for(self, field_path: FieldPath) -> Optional[SourceLocation]:
+        return next((location for location in self.key_locations if location.field_path == tuple(field_path)), None)
 
 
 class _YamlPolicyError(ValueError):
@@ -205,7 +214,7 @@ def read_zip_member_document(
     try:
         with archive.open(info, "r") as stream:
             raw_bytes = stream.read(config.max_document_bytes + 1)
-    except (OSError, EOFError, BadZipFile, RuntimeError) as exc:
+    except (OSError, EOFError, BadZipFile, RuntimeError, zlib.error) as exc:
         return _document(
             document_id=source_identifier,
             source_identifier=source_identifier,
@@ -317,9 +326,12 @@ def _validate_node_tree(
     path: FieldPath = (),
     depth: int = 0,
     counter: Optional[list[int]] = None,
+    key_locations: Optional[list[SourceLocation]] = None,
 ) -> None:
     if counter is None:
         counter = [0]
+    if key_locations is None:
+        key_locations = []
     counter[0] += 1
     if counter[0] > config.max_node_count:
         raise _YamlPolicyError(f"YAML node limit {config.max_node_count} exceeded.", node.start_mark, path)
@@ -341,10 +353,29 @@ def _validate_node_tree(
             if key in seen:
                 raise _YamlPolicyError(f"Duplicate mapping key {key!r}.", key_node.start_mark, value_path)
             seen[key] = key_node
-            _validate_node_tree(document, value_node, config, locations, value_path, depth + 1, counter)
+            key_locations.append(_node_location(document, key_node, value_path))
+            _validate_node_tree(
+                document,
+                value_node,
+                config,
+                locations,
+                value_path,
+                depth + 1,
+                counter,
+                key_locations,
+            )
     elif isinstance(node, SequenceNode):
         for index, child in enumerate(node.value):
-            _validate_node_tree(document, child, config, locations, path + (index,), depth + 1, counter)
+            _validate_node_tree(
+                document,
+                child,
+                config,
+                locations,
+                path + (index,),
+                depth + 1,
+                counter,
+                key_locations,
+            )
 
 
 def _policy_error_result(document: SourceDocument, error: _YamlPolicyError) -> YamlParseResult:
@@ -388,9 +419,10 @@ def parse_yaml_document(
         if root is None:
             return YamlParseResult(document=document, outcome=YamlParseOutcome.EMPTY, value=None)
         locations: list[SourceLocation] = []
+        key_locations: list[SourceLocation] = []
         if config.root_must_be_mapping and not isinstance(root, MappingNode):
             raise _YamlPolicyError("YAML document root must be a mapping.", root.start_mark)
-        _validate_node_tree(document, root, config, locations)
+        _validate_node_tree(document, root, config, locations, key_locations=key_locations)
         # Construct only after preflight and node-level duplicate/schema checks.
         value = yaml.safe_load(document.decoded_text)
         return YamlParseResult(
@@ -398,6 +430,7 @@ def parse_yaml_document(
             outcome=YamlParseOutcome.PARSED,
             value=_freeze(value),
             locations=tuple(locations),
+            key_locations=tuple(key_locations),
         )
     except _YamlPolicyError as exc:
         return _policy_error_result(document, exc)

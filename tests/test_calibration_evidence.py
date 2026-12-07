@@ -52,7 +52,7 @@ def component(**overrides):
 
 
 def test_evidence_enums_expose_required_states():
-    assert {state.value for state in CalibrationPresenceStatus} == {"MISSING", "PRESENT"}
+    assert {state.value for state in CalibrationPresenceStatus} == {"MISSING", "PRESENT", "UNKNOWN"}
     assert {state.value for state in CalibrationParseStatus} == {"NOT_ATTEMPTED", "PARSED", "INVALID"}
     assert {state.value for state in CalibrationStructureStatus} == {"NOT_ASSESSED", "VALID", "INVALID"}
     assert {state.value for state in CalibrationUnitStatus} == {
@@ -100,6 +100,25 @@ def test_missing_invalid_and_parsed_source_states_are_distinct():
     assert invalid.presence == CalibrationPresenceStatus.PRESENT
     assert invalid.source_provenance and invalid.parse_reason
     assert parsed.parse_status == CalibrationParseStatus.PARSED
+
+
+def test_unknown_presence_requires_unattempted_parse_and_unassessed_structure():
+    unknown = component(
+        presence=CalibrationPresenceStatus.UNKNOWN,
+        parse_status=CalibrationParseStatus.NOT_ATTEMPTED,
+        source_provenance=(source_ref(),),
+    )
+
+    assert unknown.presence == CalibrationPresenceStatus.UNKNOWN
+    assert unknown.parse_status == CalibrationParseStatus.NOT_ATTEMPTED
+    assert unknown.structure_status == CalibrationStructureStatus.NOT_ASSESSED
+    assert unknown.scientific_status == CalibrationScientificStatus.UNASSESSED
+
+    with pytest.raises(ValueError, match="NOT_ATTEMPTED"):
+        component(
+            presence=CalibrationPresenceStatus.UNKNOWN,
+            parse_status=CalibrationParseStatus.INVALID,
+        )
 
 
 def test_unknown_units_frames_and_science_remain_explicit():
@@ -189,6 +208,14 @@ def test_component_and_provenance_collections_are_immutable_and_copied():
         {"presence": CalibrationPresenceStatus.MISSING,
          "parse_status": CalibrationParseStatus.NOT_ATTEMPTED,
          "structure_status": CalibrationStructureStatus.VALID},
+        {"presence": CalibrationPresenceStatus.UNKNOWN,
+         "parse_status": CalibrationParseStatus.NOT_ATTEMPTED,
+         "unit_status": CalibrationUnitStatus.SOURCE_DECLARED,
+         "unit": "Hz"},
+        {"presence": CalibrationPresenceStatus.UNKNOWN,
+         "parse_status": CalibrationParseStatus.NOT_ATTEMPTED,
+         "frame_semantics_status": CalibrationFrameSemanticsStatus.SOURCE_DECLARED,
+         "frame_claim": CalibrationFrameClaim(convention="source-label")},
         {"parse_status": CalibrationParseStatus.INVALID},
         {"structure_status": CalibrationStructureStatus.INVALID},
     ],
